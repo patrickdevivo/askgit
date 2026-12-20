@@ -1,0 +1,1238 @@
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    process::{Command, Output},
+};
+use tempfile::TempDir;
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Ada")
+        .env("GIT_AUTHOR_EMAIL", "ada@example.org")
+        .env("GIT_COMMITTER_NAME", "Bob")
+        .env("GIT_COMMITTER_EMAIL", "bob@example.org")
+        .env("GIT_AUTHOR_DATE", "2020-12-31T23:00:00-0500")
+        .env("GIT_COMMITTER_DATE", "2021-01-01T04:00:01Z")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+fn repo() -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    git(tmp.path(), &["init", "-q", "-b", "main"]);
+    tmp
+}
+fn run(repo: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .arg("--repo")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap()
+}
+fn query(repo: &Path, args: &[&str]) -> Value {
+    let mut argv = vec!["--json"];
+    argv.extend(args);
+    let out = run(repo, &argv);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    serde_json::from_slice(&out.stdout).expect("valid JSON")
+}
+#[test]
+fn schema_without_repository_and_empty_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let schema = query(tmp.path(), &["schema"]);
+    assert_eq!(schema["tables"][0]["columns"].as_array().unwrap().len(), 11);
+    let tmp = repo();
+    let data = query(tmp.path(), &["select subject from commits"]);
+    assert_eq!(data["rows"], json!([]));
+    assert!(data["revision"].is_null());
+    assert_eq!(data["columns"][0]["name"], "subject");
+}
+#[test]
+fn full_record_and_projection() {
+    let tmp = repo();
+    let r = tmp.path();
+    let message = format!("first 🦀\n\n_H:fake\n_aN:other\n{}", "x".repeat(70000));
+    git(r, &["commit", "--allow-empty", "-m", &message]);
+    let id = git(r, &["rev-parse", "HEAD"]);
+    let result = query(r, &["select * from commits"]);
+    let row = &result["rows"][0];
+    assert_eq!(result["revision"], id);
+    assert_eq!(row["commit_hash"], id);
+    assert_eq!(row["author_name"], "Ada");
+    assert_eq!(row["committer_email"], "bob@example.org");
+    assert_eq!(row["parent_count"], 0);
+    assert_eq!(row["authored_at"], "2021-01-01T04:00:00Z");
+    assert_eq!(row["committed_at"], "2021-01-01T04:00:01Z");
+    assert_eq!(row["message"], format!("{message}\n"));
+    assert_eq!(row["subject"], "first 🦀");
+    let years = query(
+        r,
+        &["select year(committed_at) as yr, year(authored_at) as ay from commits"],
+    );
+    assert_eq!(years["rows"], json!([{"yr":2021,"ay":2021}]));
+    let out = run(r, &["select author_email from commits"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ada@example.org"));
+}
+#[test]
+fn merge_and_revision_scope() {
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "root"]);
+    git(r, &["tag", "base"]);
+    git(r, &["checkout", "-b", "side"]);
+    git(r, &["commit", "--allow-empty", "-m", "side"]);
+    git(r, &["checkout", "main"]);
+    git(r, &["commit", "--allow-empty", "-m", "main"]);
+    git(r, &["merge", "--no-ff", "side", "-m", "merge"]);
+    let result = query(
+        r,
+        &[
+            "--rev",
+            "base..HEAD",
+            "select parent_count, count(*) as n from commits group by 1 order by 1",
+        ],
+    );
+    assert_eq!(
+        result["rows"],
+        json!([{"parent_count":1,"n":2},{"parent_count":2,"n":1}])
+    );
+    let counts = query(r, &["select count(*) as n from commits"]);
+    assert_eq!(counts["rows"][0]["n"], 4);
+    let cte = query(
+        r,
+        &[
+            "with a as (select * from commits) select count(*) as n from a join commits using(commit_hash)",
+        ],
+    );
+    assert_eq!(cte["rows"][0]["n"], 4);
+    let first = query(
+        r,
+        &["select subject, null as missing, parent_count>1 as merged from commits limit 1;"],
+    );
+    assert_eq!(
+        first["rows"],
+        json!([{"subject":"merge","missing":null,"merged":true}])
+    );
+}
+#[test]
+fn invalid_input_fails_cleanly() {
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "root"]);
+    for args in [
+        vec!["--rev", "missing", "select * from commits"],
+        vec!["--rev", "main...side", "select * from commits"],
+        vec!["select bogus from commits"],
+        vec!["select 1; select 2"],
+        vec!["select * from read_csv('/etc/hosts')"],
+        vec!["copy commits to 'out.csv'"],
+    ] {
+        let output = run(r, &args);
+        assert!(!output.status.success(), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}");
+        assert!(!output.stderr.is_empty());
+    }
+}
+
+#[test]
+fn multiple_chunks_and_early_limit() {
+    use std::{io::Write, process::Stdio};
+    let tmp = repo();
+    let mut import = Command::new("git")
+        .current_dir(tmp.path())
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = import.stdin.take().unwrap();
+    for i in 0..3000 {
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter Ada <ada@example.org> {} +0000\ndata 4\n{i:04}\nM 100644 inline counter\ndata 4\n{i:04}\n",
+            1500000000 + i
+        )
+        .unwrap();
+    }
+    drop(input);
+    assert!(import.wait().unwrap().success());
+    let result = query(
+        tmp.path(),
+        &[
+            "SELECT count(*) AS n, count(distinct subject) AS distinct_n, sum(parent_count) AS edges FROM commits",
+        ],
+    );
+    assert_eq!(
+        result["rows"],
+        json!([{"n":3000,"distinct_n":3000,"edges":2999}])
+    );
+    let edits = query(
+        tmp.path(),
+        &[
+            "select count(*) n, count(old_hash) with_parent, sum(additions) added, sum(deletions) removed from changes",
+        ],
+    );
+    assert_eq!(
+        edits["rows"],
+        json!([{"n":3000,"with_parent":2999,"added":3000,"removed":2999}])
+    );
+    let recent = query(tmp.path(), &["select path from changes limit 1"]);
+    assert_eq!(recent["rows"], json!([{"path":"counter"}]));
+    let first = query(tmp.path(), &["select subject from commits limit 2"]);
+    assert_eq!(
+        first["rows"],
+        json!([{"subject":"2999"},{"subject":"2998"}])
+    );
+}
+
+#[test]
+fn changes_root_move_binary_and_unusual_names() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+    let schema = query(r, &["schema"]);
+    assert_eq!(
+        schema["tables"][1]["primary_key"],
+        json!(["commit_hash", "path"])
+    );
+    assert_eq!(
+        query(r, &["select count(*) n from changes"])["rows"][0]["n"],
+        0
+    );
+    let name = "\nname\twith\nlines";
+    fs::write(r.join(name), "old\n").unwrap();
+    fs::write(r.join("binary"), [0u8, 1, 2]).unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "add"]);
+    let root = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["mv", name, "new"]);
+    git(r, &["commit", "-m", "move"]);
+    git(r, &["commit", "--allow-empty", "-m", "empty"]);
+    let rows = query(r, &["SELECT * FROM changes ORDER BY path,status"]);
+    let rows = rows["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["path"], name);
+    assert_eq!(rows[0]["status"], "A");
+    assert!(rows[0]["parent_hash"].is_null());
+    assert!(rows[0]["old_mode"].is_null());
+    assert!(rows[0]["old_hash"].is_null());
+    assert_eq!(rows[0]["new_mode"], "100644");
+    assert_eq!(rows[0]["additions"], 1);
+    assert_eq!(rows[1]["status"], "D");
+    assert_eq!(rows[1]["parent_hash"], root);
+    assert!(rows[1]["new_mode"].is_null());
+    assert!(rows[1]["new_hash"].is_null());
+    assert_eq!(rows[1]["deletions"], 1);
+    assert_eq!(rows[2]["path"], "binary");
+    assert!(rows[2]["additions"].is_null() && rows[2]["deletions"].is_null());
+    assert_eq!(rows[3]["new_hash"], rows[1]["old_hash"]);
+    for projection in [
+        "path",
+        "path, additions",
+        "path, old_mode",
+        "path, additions, status",
+    ] {
+        let res = query(
+            r,
+            &[
+                "--rev",
+                "HEAD~2..HEAD",
+                &format!("select {projection} from changes order by path"),
+            ],
+        );
+        let paths: Vec<_> = res["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["path"].clone())
+            .collect();
+        assert_eq!(paths, json!([name, "new"]).as_array().unwrap().to_owned());
+    }
+}
+
+#[test]
+fn changes_join_excludes_merges_and_keeps_modes() {
+    let tmp = repo();
+    let r = tmp.path();
+    std::fs::write(r.join("a"), "a\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "init"]);
+    git(r, &["checkout", "-b", "side"]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(r.join("a"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    git(r, &["update-index", "--chmod=+x", "a"]);
+    git(r, &["commit", "-m", "chmod"]);
+    git(r, &["checkout", "main"]);
+    git(r, &["merge", "--no-ff", "--no-commit", "side"]);
+    std::fs::write(r.join("only-merge"), "extra\n").unwrap();
+    git(r, &["add", "only-merge"]);
+    git(r, &["commit", "-m", "merge"]);
+    let data = query(
+        r,
+        &[
+            "select subject,status,new_mode,additions,deletions from commits join changes using(commit_hash) order by subject",
+        ],
+    );
+    assert_eq!(
+        data["rows"],
+        json!([
+            {"subject":"chmod","status":"M","new_mode":"100755","additions":0,"deletions":0},
+            {"subject":"init","status":"A","new_mode":"100644","additions":1,"deletions":0}
+        ])
+    );
+}
+
+#[test]
+fn changes_shallow_history_is_explicit() {
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "first"]);
+    git(r, &["commit", "--allow-empty", "-m", "second"]);
+    std::fs::write(
+        r.join(".git/shallow"),
+        format!("{}\n", git(r, &["rev-parse", "HEAD"])),
+    )
+    .unwrap();
+    let out = run(r, &["select * from changes"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("shallow"));
+    assert_eq!(
+        query(r, &["select count(*) as n from commits"])["rows"][0]["n"],
+        1
+    );
+}
+
+#[test]
+fn snapshot_schema_and_unborn_head() {
+    let tmp = repo();
+    let r = tmp.path();
+    let schema = query(r, &["schema"]);
+    for (index, name, key) in [(2, "files", "path"), (3, "refs", "ref_name")] {
+        let table = &schema["tables"][index];
+        assert_eq!(table["name"], name);
+        assert_eq!(table["primary_key"], json!([key]));
+        let data = query(r, &[&format!("select * from {name}")]);
+        assert_eq!(data["rows"], json!([]));
+        assert_eq!(data["columns"].as_array().unwrap().len(), 4);
+        for i in 0..4 {
+            assert_eq!(table["columns"][i]["name"], data["columns"][i]["name"]);
+        }
+    }
+}
+
+#[test]
+fn files_at_tip_from_subdirectory_and_bare_repo() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+    let odd = "sub/\nwith\ttab\n🦀";
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join(odd), "hello").unwrap();
+    fs::write(r.join("outside"), "committed").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    let base = git(r, &["rev-parse", "HEAD"]);
+    let blob = git(r, &["rev-parse", "HEAD:outside"]);
+    let link = git(r, &["rev-parse", &format!("HEAD:{odd}")]);
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{base},vendor/pkg"),
+        ],
+    );
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{link},link"),
+        ],
+    );
+    git(r, &["commit", "-m", "links"]);
+    fs::write(r.join("outside"), "staged").unwrap();
+    git(r, &["add", "outside"]);
+    fs::write(r.join("untracked"), "ignore").unwrap();
+
+    let snapshot = query(
+        &r.join("sub"),
+        &["--rev", "HEAD..HEAD", "select * from files order by path"],
+    );
+    assert_eq!(
+        snapshot["rows"],
+        json!([
+            {"path":"link","mode":"120000","object_type":"blob","object_hash":link},
+            {"path":"outside","mode":"100644","object_type":"blob","object_hash":blob},
+            {"path":odd,"mode":"100644","object_type":"blob","object_hash":link},
+            {"path":"vendor/pkg","mode":"160000","object_type":"commit","object_hash":base}
+        ])
+    );
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        r,
+        &["clone", "--bare", "-q", ".", bare.path().to_str().unwrap()],
+    );
+    let old = query(
+        bare.path(),
+        &[
+            "--rev",
+            "HEAD..HEAD~1",
+            "select path from files order by path",
+        ],
+    );
+    assert_eq!(old["rows"], json!([{"path":"outside"},{"path":odd}]));
+    assert_eq!(
+        query(r, &["select count(*) n from files"])["rows"][0]["n"],
+        4
+    );
+    assert_eq!(
+        query(r, &["select path from files limit 1"])["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn refs_peel_tags_and_preserve_out_of_range_targets() {
+    let tmp = repo();
+    let r = tmp.path();
+    std::fs::write(r.join("a"), "text").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    let base = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["tag", "light"]);
+    git(r, &["tag", "-a", "v1", "-m", "release"]);
+    git(r, &["tag", "-a", "nested", "v1", "-m", "nested release"]);
+    git(r, &["tag", "-a", "blob", "HEAD:a", "-m", "file"]);
+    git(r, &["tag", "tree", "HEAD^{tree}"]);
+    git(r, &["update-ref", "refs/remotes/upstream/main", "HEAD"]);
+    git(r, &["commit", "--allow-empty", "-m", "next"]);
+    let head = git(r, &["rev-parse", "HEAD"]);
+    let rows = query(
+        r,
+        &["--rev", "HEAD~1", "select * from refs order by ref_name"],
+    );
+    let rows = rows["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), git(r, &["show-ref"]).lines().count());
+    for row in rows {
+        let name = row["ref_name"].as_str().unwrap();
+        assert_eq!(row["object_hash"], git(r, &["rev-parse", name]));
+        assert_eq!(row["object_type"], git(r, &["cat-file", "-t", name]));
+        match name {
+            "refs/heads/main" => assert_eq!(row["commit_hash"], head),
+            "refs/tags/tree" | "refs/tags/blob" => assert!(row["commit_hash"].is_null()),
+            _ => assert_eq!(row["commit_hash"], base),
+        }
+    }
+    for col in ["ref_name", "object_hash", "object_type", "commit_hash"] {
+        let data = query(r, &[&format!("select {col} from refs order by ref_name")]);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(data["rows"][i][col], row[col]);
+        }
+    }
+    let data = query(
+        r,
+        &[
+            "--rev",
+            "light..HEAD",
+            "select ref_name,subject from refs join commits using(commit_hash)",
+        ],
+    );
+    assert_eq!(
+        data["rows"],
+        json!([{"ref_name":"refs/heads/main","subject":"next"}])
+    );
+}
+
+#[test]
+fn current_paths_exclude_removed_tests_and_include_tagged_history() {
+    let tmp = repo();
+    let r = tmp.path();
+    for path in ["install.rb", "old_spec.rb", "install_spec.rb"] {
+        std::fs::write(r.join(path), "first").unwrap();
+    }
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "first"]);
+    git(r, &["tag", "-a", "v1", "-m", "release"]);
+    git(r, &["rm", "old_spec.rb"]);
+    git(r, &["commit", "-m", "delete"]);
+    let data = query(
+        r,
+        &[
+            "select ref_name, subject, path from refs join commits using(commit_hash)
+        join changes using(commit_hash) join files using(path)
+        where ref_name like 'refs/tags/%' and ends_with(path, '_spec.rb')",
+        ],
+    );
+    assert_eq!(
+        data["rows"],
+        json!([{"ref_name":"refs/tags/v1","subject":"first","path":"install_spec.rb"}])
+    );
+}
+
+#[test]
+fn repo_flag_ignores_git_dir_env_and_json_handles_pipe_and_git_errors() {
+    use std::{io::Read, process::Stdio};
+    let a = repo();
+    let b = repo();
+    git(a.path(), &["commit", "--allow-empty", "-m", "from-a"]);
+    std::fs::write(b.path().join("f"), "hello\n").unwrap();
+    git(b.path(), &["add", "."]);
+    git(b.path(), &["commit", "-m", "from-b"]);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .env("GIT_DIR", a.path().join(".git"))
+        .args([
+            "--repo",
+            b.path().to_str().unwrap(),
+            "--json",
+            "select subject from commits",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["rows"], json!([{"subject":"from-b"}]));
+
+    // Closed stdout pipe while streaming JSON should exit cleanly with empty stderr.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args([
+            "--repo",
+            b.path().to_str().unwrap(),
+            "--json",
+            "select range as i, repeat('x', 500) as s from range(1000)",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut head = [0u8; 16];
+    stdout.read_exact(&mut head).unwrap();
+    drop(stdout);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+
+    // A Git failure inside a scan must stay valid JSON on stderr and include Git's diagnostic.
+    let tree = git(b.path(), &["rev-parse", "HEAD^{tree}"]);
+    std::fs::remove_file(
+        b.path()
+            .join(".git/objects")
+            .join(&tree[..2])
+            .join(&tree[2..]),
+    )
+    .unwrap();
+    let failed = run(b.path(), &["--json", "select path from changes"]);
+    assert!(!failed.status.success());
+    assert!(failed.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&failed.stderr).expect("single JSON error on stderr");
+    assert!(err["error"].as_str().unwrap().contains(&tree));
+}
+
+#[test]
+fn parents_edges_order_and_range_boundaries() {
+    let tmp = repo();
+    let r = tmp.path();
+    assert_eq!(query(r, &["select * from parents"])["rows"], json!([]));
+    git(r, &["commit", "--allow-empty", "-m", "root"]);
+    let root = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["checkout", "-b", "side"]);
+    git(r, &["commit", "--allow-empty", "-m", "side"]);
+    let side = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["checkout", "main"]);
+    git(r, &["commit", "--allow-empty", "-m", "main"]);
+    let main_c = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["merge", "--no-ff", "side", "-m", "merge"]);
+    let merge = git(r, &["rev-parse", "HEAD"]);
+
+    // Root has 0 rows; merge has 2 ordered parents (1 = main, 2 = side).
+    let rows = query(
+        r,
+        &["select * from parents order by commit_hash, parent_number"],
+    )["rows"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(rows.len(), 4);
+    let merge_edges = query(
+        r,
+        &[&format!(
+            "select parent_number, parent_hash from parents where commit_hash = '{merge}' order by parent_number"
+        )],
+    );
+    assert_eq!(
+        merge_edges["rows"],
+        json!([
+            {"parent_number": 1, "parent_hash": main_c},
+            {"parent_number": 2, "parent_hash": side}
+        ])
+    );
+
+    // Range A..B includes edges whose parent falls outside the range.
+    let ranged = query(
+        r,
+        &[
+            "--rev",
+            &format!("{root}..{side}"),
+            "select commit_hash, parent_number, parent_hash from parents",
+        ],
+    );
+    assert_eq!(
+        ranged["rows"],
+        json!([{"commit_hash": side, "parent_number": 1, "parent_hash": root}])
+    );
+
+    // Projection without commit_hash still counts accurately.
+    assert_eq!(
+        query(r, &["select count(*) as n from parents"])["rows"][0]["n"],
+        4
+    );
+}
+
+#[test]
+fn tags_distinguish_annotated_lightweight_and_nested() {
+    let tmp = repo();
+    let r = tmp.path();
+    assert_eq!(query(r, &["select * from tags"])["rows"], json!([]));
+    std::fs::write(r.join("a"), "hello\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "commit message"]);
+    let head = git(r, &["rev-parse", "HEAD"]);
+    let blob = git(r, &["rev-parse", "HEAD:a"]);
+    git(r, &["tag", "light"]);
+    git(r, &["tag", "-a", "v1", "-m", "release 1\n\nnotes"]);
+    let v1_hash = git(r, &["rev-parse", "refs/tags/v1"]);
+    git(r, &["tag", "-a", "nested", "v1", "-m", "outer"]);
+    git(r, &["tag", "-a", "blobtag", "HEAD:a", "-m", "file tag"]);
+
+    let rows = query(r, &["select * from tags order by tag_name"]);
+    let rows = rows["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+
+    // blobtag
+    assert_eq!(rows[0]["tag_name"], "blobtag");
+    assert_eq!(rows[0]["target_hash"], blob);
+    assert_eq!(rows[0]["target_type"], "blob");
+    assert_eq!(rows[0]["tagger_name"], "Bob");
+    assert_eq!(rows[0]["tagger_email"], "bob@example.org");
+    assert_eq!(rows[0]["tagged_at"], "2021-01-01T04:00:01Z");
+    assert_eq!(rows[0]["message"], "file tag\n");
+
+    // lightweight tag has NULL annotation metadata (does not leak commit message)
+    assert_eq!(rows[1]["tag_name"], "light");
+    assert!(rows[1]["tag_hash"].is_null());
+    assert_eq!(rows[1]["target_hash"], head);
+    assert_eq!(rows[1]["target_type"], "commit");
+    assert!(rows[1]["tagger_name"].is_null());
+    assert!(rows[1]["tagger_email"].is_null());
+    assert!(rows[1]["tagged_at"].is_null());
+    assert!(rows[1]["message"].is_null());
+
+    // nested annotated tag peels to commit
+    assert_eq!(rows[2]["tag_name"], "nested");
+    assert_eq!(rows[2]["target_hash"], head);
+    assert_eq!(rows[2]["target_type"], "commit");
+    assert_eq!(rows[2]["message"], "outer\n");
+
+    // v1 annotated tag preserves multiline message
+    assert_eq!(rows[3]["tag_name"], "v1");
+    assert_eq!(rows[3]["tag_hash"], v1_hash);
+    assert_eq!(rows[3]["target_hash"], head);
+    assert_eq!(rows[3]["message"], "release 1\n\nnotes\n");
+
+    // Narrow projections work without touching message/tagger fields.
+    assert_eq!(
+        query(r, &["select tag_name from tags order by tag_name"])["rows"],
+        json!([
+            {"tag_name": "blobtag"},
+            {"tag_name": "light"},
+            {"tag_name": "nested"},
+            {"tag_name": "v1"}
+        ])
+    );
+    assert_eq!(
+        query(
+            r,
+            &["select tag_name, target_type from tags order by tag_name"]
+        )["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        4
+    );
+}
+
+#[test]
+fn diff_captures_net_changes_including_merges_and_projections() {
+    let tmp = repo();
+    let r = tmp.path();
+    std::fs::write(r.join("keep"), "a\n").unwrap();
+    std::fs::write(r.join("drop"), "bye\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+    git(r, &["tag", "v1"]);
+
+    git(r, &["checkout", "-b", "side"]);
+    std::fs::write(r.join("keep"), "a\nb\n").unwrap();
+    git(r, &["add", "keep"]);
+    git(r, &["commit", "-m", "edit keep"]);
+
+    git(r, &["checkout", "main"]);
+    git(r, &["merge", "--no-ff", "--no-commit", "side"]);
+    git(r, &["rm", "drop"]);
+    std::fs::write(r.join("merge-added"), "hi\n").unwrap();
+    git(r, &["add", "merge-added"]);
+    git(r, &["commit", "-m", "merge"]);
+
+    let rows = query(
+        r,
+        &["select path, status, additions, deletions from diff('v1', 'HEAD') order by path"],
+    );
+    assert_eq!(
+        rows["rows"],
+        json!([
+            {"path": "drop", "status": "D", "additions": 0, "deletions": 1},
+            {"path": "keep", "status": "M", "additions": 1, "deletions": 0},
+            {"path": "merge-added", "status": "A", "additions": 1, "deletions": 0}
+        ])
+    );
+    // Name-only and identical-tree diffs
+    assert_eq!(
+        query(r, &["select path from diff('v1', 'HEAD') order by path"])["rows"],
+        json!([{"path": "drop"}, {"path": "keep"}, {"path": "merge-added"}])
+    );
+    assert_eq!(
+        query(r, &["select * from diff('v1', 'v1')"])["rows"],
+        json!([])
+    );
+    let bad = run(r, &["select * from diff('missing', 'HEAD')"]);
+    assert!(!bad.status.success());
+}
+
+#[test]
+fn blame_and_read_file_work_from_subdir_and_bare_repo() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+    // Unborn HEAD returns 0 rows cleanly.
+    assert_eq!(
+        query(r, &["select * from blame('a.txt')"])["rows"],
+        json!([])
+    );
+    assert_eq!(
+        query(r, &["select * from read_file('a.txt')"])["rows"],
+        json!([])
+    );
+
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join("a.txt"), "first\nsecond\n").unwrap();
+    fs::write(r.join("bin.dat"), [0u8, 255, 1]).unwrap();
+    fs::write(r.join("empty.txt"), "").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "c1"]);
+    let c1 = git(r, &["rev-parse", "HEAD"]);
+
+    fs::write(r.join("a.txt"), "first\nchanged\n").unwrap();
+    git(r, &["add", "a.txt"]);
+    git(r, &["commit", "-m", "c2"]);
+    let c2 = git(r, &["rev-parse", "HEAD"]);
+
+    // Blame from a subdirectory resolves repo-relative path and joins to commits.
+    let blamed = query(
+        &r.join("sub"),
+        &[
+            "select b.line_no, b.commit_hash, b.original_line_no, b.original_path, b.line, c.subject \
+             from blame('a.txt') b join commits c using (commit_hash) order by b.line_no",
+        ],
+    );
+    assert_eq!(
+        blamed["rows"],
+        json!([
+            {"line_no": 1, "commit_hash": c1, "original_line_no": 1, "original_path": "a.txt", "line": "first", "subject": "c1"},
+            {"line_no": 2, "commit_hash": c2, "original_line_no": 2, "original_path": "a.txt", "line": "changed", "subject": "c2"}
+        ])
+    );
+
+    // Historical rev named parameter on blame and read_file, plus empty file blame.
+    let hist = query(
+        r,
+        &["select line_no, line from blame('a.txt', rev := 'HEAD~1') order by line_no"],
+    );
+    assert_eq!(
+        hist["rows"],
+        json!([{"line_no": 1, "line": "first"}, {"line_no": 2, "line": "second"}])
+    );
+    assert_eq!(
+        query(r, &["select * from blame('empty.txt')"])["rows"],
+        json!([])
+    );
+
+    // read_file from bare repo and subdir
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        r,
+        &["clone", "--bare", "-q", ".", bare.path().to_str().unwrap()],
+    );
+    let file = query(
+        bare.path(),
+        &["select path, size, content from read_file('a.txt', rev := 'HEAD~1')"],
+    );
+    assert_eq!(
+        file["rows"],
+        json!([{"path": "a.txt", "size": 13, "content": "first\nsecond\n"}])
+    );
+    assert_eq!(
+        query(bare.path(), &["select count(*) as n from blame('a.txt')"])["rows"][0]["n"],
+        2
+    );
+
+    // Metadata-only projection on binary file works; requesting content rejects invalid UTF-8.
+    let meta = query(r, &["select path, size from read_file('bin.dat')"]);
+    assert_eq!(meta["rows"], json!([{"path": "bin.dat", "size": 3}]));
+    assert!(
+        !run(r, &["select content from read_file('bin.dat')"])
+            .status
+            .success()
+    );
+
+    // max_bytes cap rejects oversized reads and missing/directory paths fail cleanly.
+    assert!(
+        !run(r, &["select * from read_file('a.txt', max_bytes := 5)"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(r, &["select * from read_file('missing')"])
+            .status
+            .success()
+    );
+    assert!(!run(r, &["select * from read_file('sub')"]).status.success());
+    assert!(!run(r, &["select * from blame('missing')"]).status.success());
+    assert!(
+        !run(r, &["select * from diff(NULL, 'HEAD')"])
+            .status
+            .success()
+    );
+    assert!(!run(r, &["select * from blame(NULL)"]).status.success());
+    assert!(!run(r, &["select * from read_file(NULL)"]).status.success());
+    assert_eq!(
+        query(
+            r,
+            &["select count(*) as n from blame('a.txt', rev := NULL)"]
+        )["rows"][0]["n"],
+        2
+    );
+    assert_eq!(
+        query(
+            r,
+            &["select size from read_file('a.txt', rev := NULL, max_bytes := NULL)"]
+        )["rows"][0]["size"],
+        14
+    );
+}
+
+#[test]
+fn cli_file_stdin_and_compact_formats() {
+    use std::{io::Write, process::Stdio};
+    let tmp = repo();
+    let r = tmp.path();
+    git(
+        r,
+        &[
+            "commit",
+            "--allow-empty",
+            "-m",
+            "line1\n\nline2\twith\\slash",
+        ],
+    );
+
+    // -f FILE with --jsonl
+    let qpath = tmp.path().join("q.sql");
+    std::fs::write(
+        &qpath,
+        "select subject, message, null as empty from commits",
+    )
+    .unwrap();
+    let out = run(r, &["--jsonl", "-f", qpath.to_str().unwrap()]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<_> = std::str::from_utf8(&out.stdout).unwrap().lines().collect();
+    assert_eq!(lines.len(), 1);
+    let row: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(row["subject"], "line1");
+    assert_eq!(row["empty"], Value::Null);
+
+    // Positional "-" reads SQL from stdin with --tsv (escapes tabs, newlines, backslashes)
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args(["--repo", r.to_str().unwrap(), "--tsv", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"select subject, message, null as empty from commits")
+        .unwrap();
+    let tsv = child.wait_with_output().unwrap();
+    assert!(
+        tsv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&tsv.stderr)
+    );
+    let tsv_str = std::str::from_utf8(&tsv.stdout).unwrap();
+    assert_eq!(
+        tsv_str,
+        "subject\tmessage\tempty\nline1\tline1\\n\\nline2\\twith\\\\slash\\n\t\n"
+    );
+
+    // --csv quotes commas, quotes and newlines per RFC 4180
+    let csv = run(
+        r,
+        &[
+            "--csv",
+            "select 'a, \"b\"' as quoted, message, null as empty from commits",
+        ],
+    );
+    assert!(
+        csv.status.success(),
+        "{}",
+        String::from_utf8_lossy(&csv.stderr)
+    );
+    assert_eq!(
+        std::str::from_utf8(&csv.stdout).unwrap(),
+        "quoted,message,empty\n\"a, \"\"b\"\"\",\"line1\n\nline2\twith\\slash\n\",\n"
+    );
+
+    // Schema discovery supports --json, --jsonl, --tsv, --csv
+    let schema = query(r, &["schema"]);
+    assert_eq!(schema["tables"].as_array().unwrap().len(), 6);
+    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 3);
+    assert!(run(r, &["--jsonl", "schema"]).status.success());
+    assert!(run(r, &["--tsv", "schema"]).status.success());
+    assert!(run(r, &["--csv", "schema"]).status.success());
+
+    // Conflicting format flags fail cleanly
+    assert!(!run(r, &["--json", "--tsv", "select 1"]).status.success());
+    assert!(!run(r, &["--csv", "--jsonl", "select 1"]).status.success());
+}
+
+#[test]
+fn blame_porcelain_renames_no_trailing_lf_and_read_file_limits() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+    let odd = "quoted \"name\"\tfile.txt";
+    fs::write(r.join("orig.txt"), "top\nmiddle\nbottom").unwrap();
+    fs::write(r.join("empty.txt"), "").unwrap();
+    fs::write(r.join(odd), "odd line").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "c1"]);
+    let c1 = git(r, &["rev-parse", "HEAD"]);
+    let link_blob = git(r, &["rev-parse", "HEAD:orig.txt"]);
+
+    // Rename orig.txt -> moved.txt and edit only the middle line so c1 owns
+    // two non-contiguous blocks (line 1 and line 3, no trailing LF).
+    git(r, &["mv", "orig.txt", "moved.txt"]);
+    fs::write(r.join("moved.txt"), "top\npatched\nbottom").unwrap();
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{link_blob},sym"),
+        ],
+    );
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{c1},submod"),
+        ],
+    );
+    git(r, &["add", "moved.txt"]);
+    git(r, &["commit", "-m", "c2"]);
+    let c2 = git(r, &["rev-parse", "HEAD"]);
+
+    let blamed = query(r, &["select * from blame('moved.txt') order by line_no"]);
+    assert_eq!(
+        blamed["rows"],
+        json!([
+            {"line_no": 1, "commit_hash": c1, "original_line_no": 1, "original_path": "orig.txt", "line": "top"},
+            {"line_no": 2, "commit_hash": c2, "original_line_no": 2, "original_path": "moved.txt", "line": "patched"},
+            {"line_no": 3, "commit_hash": c1, "original_line_no": 3, "original_path": "orig.txt", "line": "bottom"}
+        ])
+    );
+    // Omitting original_path skips filename caching without breaking alignment.
+    assert_eq!(
+        query(
+            r,
+            &["select line_no, line from blame('moved.txt') order by line_no"]
+        )["rows"],
+        json!([
+            {"line_no": 1, "line": "top"},
+            {"line_no": 2, "line": "patched"},
+            {"line_no": 3, "line": "bottom"}
+        ])
+    );
+    // Quoted/tab filename unquotes cleanly end-to-end.
+    assert_eq!(
+        query(
+            r,
+            &["select original_path, line from blame('quoted \"name\"\tfile.txt')"]
+        )["rows"],
+        json!([{"original_path": odd, "line": "odd line"}])
+    );
+
+    // read_file: empty file, symlink blob (read as text, not followed), gitlink rejected, max_bytes bounds.
+    assert_eq!(
+        query(
+            r,
+            &["select path, size, content from read_file('empty.txt')"]
+        )["rows"],
+        json!([{"path": "empty.txt", "size": 0, "content": ""}])
+    );
+    assert_eq!(
+        query(r, &["select path, content from read_file('sym')"])["rows"],
+        json!([{"path": "sym", "content": "top\nmiddle\nbottom"}])
+    );
+    let gitlink = run(r, &["--json", "select * from read_file('submod')"]);
+    assert!(!gitlink.status.success());
+    assert!(String::from_utf8_lossy(&gitlink.stderr).contains("not a blob"));
+    assert!(
+        !run(
+            r,
+            &["select * from read_file('empty.txt', max_bytes := -1)"]
+        )
+        .status
+        .success()
+    );
+    assert!(
+        !run(
+            r,
+            &["select * from read_file('empty.txt', max_bytes := 20000000)"]
+        )
+        .status
+        .success()
+    );
+}
+
+#[test]
+fn changes_and_diff_handle_type_changes_gitlinks_colons_and_hostile_config() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+    fs::write(r.join("item"), "a\nb\n").unwrap();
+    fs::write(r.join(":colon"), "one\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "init"]);
+    let c1 = git(r, &["rev-parse", "HEAD"]);
+
+    // Hostile repository-local Git config should not perturb scans.
+    for (k, v) in [
+        ("log.mailmap", "true"),
+        ("log.showRoot", "false"),
+        ("diff.renames", "copies"),
+        ("diff.submodule", "diff"),
+        ("diff.noprefix", "true"),
+        ("core.quotePath", "true"),
+    ] {
+        git(r, &["config", k, v]);
+    }
+    fs::write(
+        r.join(".mailmap"),
+        "Mapped <mapped@example.org> <ada@example.org>\n",
+    )
+    .unwrap();
+    fs::write(r.join("item_copy"), "a\nb\n").unwrap();
+    fs::write(r.join(":colon"), "two\n").unwrap();
+    let target_blob = git(r, &["rev-parse", "HEAD::colon"]);
+    git(r, &["rm", "--cached", "item"]);
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("120000,{target_blob},item"),
+        ],
+    );
+    git(
+        r,
+        &[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{c1},submod"),
+        ],
+    );
+    git(
+        r,
+        &[
+            "--literal-pathspecs",
+            "add",
+            "--",
+            ".mailmap",
+            "item_copy",
+            ":colon",
+        ],
+    );
+    git(r, &["commit", "-m", "second"]);
+
+    // Mailmap must not rewrite raw identities.
+    assert_eq!(
+        query(r, &["select distinct author_email from commits"])["rows"],
+        json!([{"author_email": "ada@example.org"}])
+    );
+
+    // Root commit still included despite log.showRoot=false; status T, gitlink, and :colon parse cleanly.
+    let diff_rows = query(
+        r,
+        &[&format!(
+            "select path, status, old_mode, new_mode, additions, deletions from diff('{c1}', 'HEAD') order by path"
+        )],
+    );
+    assert_eq!(
+        diff_rows["rows"],
+        json!([
+            {"path": ".mailmap", "status": "A", "old_mode": null, "new_mode": "100644", "additions": 1, "deletions": 0},
+            {"path": ":colon", "status": "M", "old_mode": "100644", "new_mode": "100644", "additions": 1, "deletions": 1},
+            {"path": "item", "status": "T", "old_mode": "100644", "new_mode": "120000", "additions": 1, "deletions": 2},
+            {"path": "item_copy", "status": "A", "old_mode": null, "new_mode": "100644", "additions": 2, "deletions": 0},
+            {"path": "submod", "status": "A", "old_mode": null, "new_mode": "160000", "additions": 1, "deletions": 0}
+        ])
+    );
+    assert_eq!(
+        query(r, &["select count(*) as n from changes"])["rows"][0]["n"],
+        7
+    );
+    assert_eq!(
+        query(r, &["select count(*) as n from changes where status = 'T'"])["rows"][0]["n"],
+        1
+    );
+}
+
+#[test]
+fn errors_formatting_file_stdin_and_special_types() {
+    use std::{io::Write, process::Stdio};
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "ok"]);
+
+    // --repo pointing to a regular file fails clearly.
+    let file_path = tmp.path().join("not_a_dir");
+    std::fs::write(&file_path, "hi").unwrap();
+    let bad_repo = run(&file_path, &["--json", "select 1"]);
+    assert!(!bad_repo.status.success());
+    let err: Value = serde_json::from_slice(&bad_repo.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("not a directory"));
+
+    // DuckDB binder error is cleaned of internal query(?) wrapper and error code suffix.
+    let bad_sql = run(r, &["--json", "select bogus from commits"]);
+    assert!(!bad_sql.status.success());
+    assert!(bad_sql.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&bad_sql.stderr).unwrap();
+    let msg = err["error"].as_str().unwrap();
+    assert!(!msg.contains("SELECT * FROM query(?)"));
+    assert!(!msg.contains("Unknown error code"));
+
+    // Non-UTF-8 commit message fails cleanly with valid JSON error on stderr.
+    let mut fi = Command::new("git")
+        .current_dir(r)
+        .args(["fast-import", "--quiet"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    fi.stdin
+        .take()
+        .unwrap()
+        .write_all(b"commit refs/heads/badutf8\ncommitter Ada <ada@example.org> 1600000000 +0000\ndata 5\nbad\xff!\n")
+        .unwrap();
+    assert!(fi.wait().unwrap().success());
+    let bad_utf8 = run(
+        r,
+        &["--rev", "badutf8", "--json", "select subject from commits"],
+    );
+    assert!(!bad_utf8.status.success());
+    assert!(bad_utf8.stdout.is_empty());
+    let err: Value = serde_json::from_slice(&bad_utf8.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("invalid UTF-8"));
+
+    // -f - reads SQL from stdin.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args(["--repo", r.to_str().unwrap(), "--tsv", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"select 42 as answer")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    assert_eq!(std::str::from_utf8(&out.stdout).unwrap(), "answer\n42\n");
+
+    // Special Arrow types across --json, --jsonl, --tsv, --csv.
+    let types_sql = "select 'NaN'::DOUBLE as nan_v, 'Inf'::DOUBLE as inf_v, 1.25 as dec_v, \
+                     1000000000000000000000000000::HUGEINT as huge_v, to_timestamp(0) as ts_v";
+    let j = query(r, &[types_sql]);
+    assert_eq!(
+        j["rows"],
+        json!([{
+            "nan_v": "NaN",
+            "inf_v": "inf",
+            "dec_v": "1.25",
+            "huge_v": "1000000000000000000000000000",
+            "ts_v": "1970-01-01T00:00:00Z"
+        }])
+    );
+    for flag in ["--jsonl", "--tsv", "--csv"] {
+        let res = run(r, &[flag, types_sql]);
+        assert!(
+            res.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert!(
+            std::str::from_utf8(&res.stdout)
+                .unwrap()
+                .contains("1970-01-01T00:00:00Z")
+        );
+    }
+}

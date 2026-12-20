@@ -1,49 +1,107 @@
-name: Publish
+name: Release
 
 on:
   push:
     tags:
-      - 'v*'
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
-  publish:
-    name: Publish for ${{ matrix.os }}
-    runs-on: ${{ matrix.os }}
+  build:
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            asset_name: mergestat-linux-amd64
-          # - os: windows-latest
-          #   asset_name: mergestat-windows-amd64
           - os: macos-latest
-            asset_name: mergestat-macos-amd64
-
+            target: aarch64-apple-darwin
+            native: true
+            macosx_deployment_target: "12.0"
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            native: false
+            macosx_deployment_target: "12.0"
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            native: true
+            macosx_deployment_target: ""
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            native: true
+            macosx_deployment_target: ""
+    runs-on: ${{ matrix.os }}
+    env:
+      MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macosx_deployment_target }}
     steps:
-    - name: Set up Go 1.19
-      uses: actions/setup-go@v5
-      with:
-        go-version: 1.19.4
-      id: go
+      - uses: actions/checkout@v4
+      - name: Verify tag matches Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          set -euo pipefail
+          crate_version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
+          if [ "v${crate_version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Cargo.toml version v${crate_version}" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke-test native binary
+        if: matrix.native
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/askgit"
+          "$bin" --version
+          "$bin" schema --json >/dev/null
+      - name: Package archive and checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          stage="askgit-${{ matrix.target }}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/askgit" LICENSE README.md "$stage/"
+          tar -czf "${stage}.tar.gz" -C "$stage" askgit LICENSE README.md
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          else
+            shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: askgit-${{ matrix.target }}
+          path: |
+            askgit-${{ matrix.target }}.tar.gz
+            askgit-${{ matrix.target }}.tar.gz.sha256
 
-    - name: Check out source
-      uses: actions/checkout@v4
-      with:
-        submodules: recursive
-
-    - name: Install libgit2
-      run: make libgit2
-
-    - name: Build
-      run: make
-
-    - name: Compress
-      run: tar -czvf mergestat.tar.gz -C .build/ .
-
-    - name: Upload binaries to release
-      uses: svenstaro/upload-release-action@v2
-      with:
-        repo_token: ${{ secrets.GITHUB_TOKEN }}
-        file: mergestat.tar.gz
-        asset_name: ${{ matrix.asset_name }}.tar.gz
-        tag: ${{ github.ref }}
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd dist
+          cat *.sha256 > checksums.txt
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            askgit-*.tar.gz \
+            askgit-*.tar.gz.sha256 \
+            checksums.txt

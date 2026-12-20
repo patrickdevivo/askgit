@@ -1,0 +1,299 @@
+//! One immutable revision selection per query and cancellable Git streams.
+use anyhow::{Context, Result, bail, ensure};
+use std::{
+    io::{BufRead, BufReader, Read},
+    path::PathBuf,
+    process::{Child, ChildStdout, Command, Stdio},
+    thread::{self, JoinHandle},
+};
+
+const REPO_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_INDEX_FILE",
+    "GIT_GRAFT_FILE",
+    "GIT_SHALLOW_FILE",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+];
+
+const STDERR_CAP: usize = 8192;
+
+#[derive(Clone)]
+pub struct History {
+    pub repo: PathBuf,
+    pub revision: Option<String>,
+}
+
+pub(crate) fn git(repo: &PathBuf) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(repo)
+        .args(["--no-pager", "--no-lazy-fetch", "--no-replace-objects"])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null());
+    for var in REPO_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+impl History {
+    pub fn resolve(repo: PathBuf, spec: &str) -> Result<Self> {
+        let repo = repo
+            .canonicalize()
+            .context("cannot find repository directory")?;
+        ensure!(repo.is_dir(), "repository path is not a directory");
+        let resolve = |rev: &str| -> Result<Option<String>> {
+            ensure!(
+                !rev.is_empty() && !rev.starts_with('-') && !rev.contains(".."),
+                "expected a commit or a two-dot revision range"
+            );
+            let output = git(&repo)
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--end-of-options",
+                    &format!("{rev}^{{commit}}"),
+                ])
+                .output()
+                .context("cannot execute git")?;
+            if !output.status.success() {
+                // An unborn branch is a valid empty input. A missing object is an error.
+                if rev == "HEAD" && spec == "HEAD" {
+                    let branch = git(&repo).args(["symbolic-ref", "-q", "HEAD"]).output()?;
+                    if branch.status.success() {
+                        let name = std::str::from_utf8(&branch.stdout)?.trim_end();
+                        let status = git(&repo)
+                            .args(["show-ref", "--verify", "--quiet", name])
+                            .status()?;
+                        if status.code() == Some(1) {
+                            return Ok(None);
+                        }
+                    }
+                }
+                bail!(
+                    "cannot resolve {rev:?}: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            let id = std::str::from_utf8(&output.stdout)?.trim();
+            ensure!(
+                matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()),
+                "expected a single Git commit ID"
+            );
+            Ok(Some(id.to_owned()))
+        };
+        let revision = match spec.split_once("..") {
+            Some((a, b)) => {
+                ensure!(
+                    !b.starts_with('.'),
+                    "three-dot ranges are unsupported, use A..B"
+                );
+                let base = resolve(a)?.context("missing base")?;
+                let head = if a == b {
+                    base.clone()
+                } else {
+                    resolve(b)?.context("missing tip")?
+                };
+                Some(format!("{base}..{head}"))
+            }
+            None => resolve(spec)?,
+        };
+        Ok(Self { repo, revision })
+    }
+
+    pub fn check_complete(&self) -> Result<()> {
+        let output = git(&self.repo)
+            .args(["rev-parse", "--is-shallow-repository"])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "could not determine whether repository is shallow"
+        );
+        ensure!(
+            output.stdout == b"false\n",
+            "changes requires a full clone. A shallow boundary would look like a root commit"
+        );
+        Ok(())
+    }
+
+    pub fn scan(&self, format: &str, options: &[&str]) -> Result<Option<GitStream>> {
+        let Some(revision) = &self.revision else {
+            return Ok(None);
+        };
+        let mut cmd = git(&self.repo);
+        cmd.args([
+            "log",
+            "--no-color",
+            "--no-notes",
+            "--no-decorate",
+            "--no-show-signature",
+            "--encoding=UTF-8",
+            "-z",
+        ])
+        .args(options)
+        .arg(format!("--format={format}"))
+        .args([revision.as_str(), "--"]);
+        Ok(Some(GitStream::start(&mut cmd, "log", 0)?))
+    }
+
+    pub fn tip(&self) -> Option<&str> {
+        self.revision.as_deref()?.rsplit("..").next()
+    }
+
+    pub fn resolve_commit(&self, rev: &str) -> Result<String> {
+        resolve_object(&self.repo, rev, "commit")
+    }
+
+    pub fn resolve_tree(&self, rev: &str) -> Result<String> {
+        resolve_object(&self.repo, rev, "tree")
+    }
+
+    pub fn work_root(&self) -> Result<PathBuf> {
+        let bare = git(&self.repo)
+            .args(["rev-parse", "--is-bare-repository"])
+            .output()?;
+        ensure!(bare.status.success(), "could not inspect repository layout");
+        if bare.stdout == b"true\n" {
+            return Ok(self.repo.clone());
+        }
+        let top = git(&self.repo)
+            .args(["rev-parse", "--show-toplevel"])
+            .output()?;
+        ensure!(top.status.success(), "could not find repository root");
+        let root = std::str::from_utf8(&top.stdout)?.trim_end_matches(['\r', '\n']);
+        Ok(PathBuf::from(root))
+    }
+}
+
+fn resolve_object(repo: &PathBuf, rev: &str, kind: &str) -> Result<String> {
+    ensure!(
+        !rev.is_empty() && !rev.starts_with('-') && !rev.contains(".."),
+        "expected a single revision"
+    );
+    let output = git(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{rev}^{{{kind}}}"),
+        ])
+        .output()
+        .context("cannot execute git")?;
+    if !output.status.success() {
+        bail!(
+            "cannot resolve {rev:?}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let id = std::str::from_utf8(&output.stdout)?.trim();
+    ensure!(
+        matches!(id.len(), 40 | 64) && id.bytes().all(|b| b.is_ascii_hexdigit()),
+        "expected a single Git object ID"
+    );
+    Ok(id.to_owned())
+}
+
+pub struct GitStream {
+    child: Child,
+    reader: BufReader<ChildStdout>,
+    stderr: Option<JoinHandle<Vec<u8>>>,
+    field: Vec<u8>,
+    finished: bool,
+    name: &'static str,
+    delimiter: u8,
+}
+
+impl GitStream {
+    pub fn start(cmd: &mut Command, name: &'static str, delimiter: u8) -> Result<Self> {
+        let mut child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("starting git {name}"))?;
+        let reader = BufReader::with_capacity(65536, child.stdout.take().context("git stdout")?);
+        let mut err = child.stderr.take().context("git stderr")?;
+        // Drain stderr concurrently into a bounded buffer to avoid pipe deadlocks and
+        // keep machine-readable stderr clean until an error is surfaced.
+        let stderr = thread::spawn(move || {
+            let mut captured = Vec::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = err.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                let remaining = STDERR_CAP.saturating_sub(captured.len());
+                captured.extend_from_slice(&buf[..n.min(remaining)]);
+            }
+            captured
+        });
+        Ok(Self {
+            child,
+            reader,
+            stderr: Some(stderr),
+            field: Vec::new(),
+            finished: false,
+            name,
+            delimiter,
+        })
+    }
+
+    // A reusable field buffer handles multiline messages and fields crossing pipe reads.
+    pub fn next_field(&mut self) -> Result<Option<&str>> {
+        if self.finished {
+            return Ok(None);
+        }
+        self.field.clear();
+        if self.reader.read_until(self.delimiter, &mut self.field)? == 0 {
+            let status = self.child.wait()?;
+            self.finished = true;
+            let err = self
+                .stderr
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let detail = String::from_utf8_lossy(&err);
+                let detail = detail.trim();
+                if detail.is_empty() {
+                    bail!("git {} exited with {status}", self.name);
+                }
+                bail!("git {} exited with {status}: {detail}", self.name);
+            }
+            return Ok(None);
+        }
+        ensure!(
+            self.field.pop() == Some(self.delimiter),
+            "truncated git field"
+        );
+        Ok(Some(
+            std::str::from_utf8(&self.field).context("Git returned invalid UTF-8")?,
+        ))
+    }
+
+    pub fn consume_lf(&mut self) -> Result<()> {
+        let mut byte = [0u8; 1];
+        self.reader
+            .read_exact(&mut byte)
+            .context("missing record newline")?;
+        ensure!(byte[0] == b'\n', "expected record newline");
+        Ok(())
+    }
+}
+
+impl Drop for GitStream {
+    fn drop(&mut self) {
+        // LIMIT and aborted queries can drop the scan while Git is writing to a full pipe.
+        if !self.finished {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        if let Some(handle) = self.stderr.take() {
+            let _ = handle.join();
+        }
+    }
+}
