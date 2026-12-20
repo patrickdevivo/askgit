@@ -1,0 +1,26 @@
+[package]
+name = "askgit"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+authors = ["Patrick DeVivo"]
+description = "Query local Git history with SQL"
+readme = "README.md"
+repository = "https://github.com/patrickdevivo/askgit"
+keywords = ["git", "sql", "duckdb", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+duckdb = { version = "1.4.4", features = ["bundled", "vtab"] }
+serde_json = "1"
+comfy-table = { version = "7.1", default-features = false }
+
+[profile.release]
+strip = true
+
+[dev-dependencies]
+tempfile = "3"

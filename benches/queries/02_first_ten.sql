@@ -1,0 +1,1 @@
+SELECT * FROM commits LIMIT 10;

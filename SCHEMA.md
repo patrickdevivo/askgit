@@ -1,0 +1,146 @@
+# Schema
+
+Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs` and `tags` describe the local repository at scan time. `diff`, `blame` and `read_file` are parameterized table functions.
+
+## commits
+
+One row per reachable commit, including empty commits and merges. Default scope is HEAD in the current repository. `--repo PATH` chooses the checkout or bare repository. `--rev REV` sets the tip. `--rev A..B` selects commits reachable from B excluding all those reachable from A. Both endpoints must be explicit. Git resolves revisions to full commit IDs before DuckDB runs. An unborn HEAD has zero rows.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| commit_hash | VARCHAR | Full object ID, unique in a scan |
+| tree_hash | VARCHAR | Root tree ID, which can repeat across commits |
+| parent_count | INTEGER | Visible parent count from Git. A merge has at least two |
+| author_name | VARCHAR | Raw author name |
+| author_email | VARCHAR | Raw author email |
+| authored_at | TIMESTAMP | Author instant expressed in UTC |
+| committer_name | VARCHAR | Raw committer name |
+| committer_email | VARCHAR | Raw committer email |
+| committed_at | TIMESTAMP | Committer instant expressed in UTC |
+| subject | VARCHAR | Git's subject line |
+| message | VARCHAR | Full Git message including subject and embedded newlines |
+
+Times use UTC by convention so DuckDB can apply date functions without ICU. Git's original offset is not preserved. Identity aliases are distinct. No mailmap rewriting. Raw identities may overcount people. Missing history in shallow repositories can appear to be roots. Never infer repository inception solely from a zero parent count in a shallow checkout.
+
+SQL gives no implicit ordering guarantee. Add `ORDER BY committed_at DESC, commit_hash` for reproducible reporting. Timestamps do not establish ancestry. Avoid reading the full message for metadata queries.
+
+## changes
+
+One row per path changed in a non-merge commit. The key is `(commit_hash, path)`. Join to commits with `USING (commit_hash)`. A range selects child commits. A parent may fall outside it.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| commit_hash | VARCHAR | Full child commit ID |
+| parent_hash | VARCHAR | Full parent commit ID, NULL at a root |
+| path | VARCHAR | Exact repository-relative UTF-8 path, including any tabs and newlines |
+| status | VARCHAR | A addition, M edit or mode change, D deletion, T type change |
+| old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
+| old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
+| additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+
+Compare roots with the empty tree. Empty commits have no changes. Moves appear as D and A. Merge-only edits are omitted. Counts describe individual edits and are not the net difference between endpoints. A mode-only change can have two measured zeroes. Shallow checkouts are rejected for this table. A query over commits alone still works there.
+
+`SELECT *` asks for line counts. Selecting just names, modes or status avoids line-diff work. Use a two-dot revision range to bound the walk. An SQL filter on a path is applied after Git traversal.
+
+## files
+
+One tracked leaf per `path` in the committed tree at the pinned tip. For `--rev A..B` this is B, even if A and B are identical. An unborn HEAD gives zero files. Index and working tree changes are excluded. Paths are relative to the repository root even when run from a subdirectory. No blob contents are requested.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path, unique in a scan |
+| object_hash | VARCHAR | Full blob or submodule commit ID |
+| object_type | VARCHAR | blob for ordinary files and symlinks, commit for gitlinks |
+| mode | VARCHAR | Octal Git mode such as 100644, 100755, 120000 or 160000 |
+
+Use `changes JOIN files USING (path)` to limit history to paths present at the tip. This includes earlier deletions of a reused path and misses edits under previous names. It says nothing about which lines survive. A join on both `path` and `changes.new_hash = files.object_hash` finds edits with matching content, possibly multiple times.
+
+## refs
+
+One row per local `refs/*` entry enumerated by Git, including remote-tracking refs. Excludes the pseudo-ref HEAD. This is a live list independent of `--rev`. Separate scans can observe concurrent ref updates. A pinned revision does not reconstruct historical branch or tag names.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| ref_name | VARCHAR | Full unique name such as refs/heads/main |
+| object_hash | VARCHAR | Full direct target ID, including tag objects |
+| object_type | VARCHAR | Direct target type such as commit, tag, tree or blob |
+| commit_hash | VARCHAR | Full commit ID after following tags, NULL for non-commit targets |
+
+Use `refs LEFT JOIN commits USING (commit_hash)` to retain refs outside the selected history. Multiple names can point to one commit. Joining a tag to a commit identifies its exact target, not the complete set of commits included in a release.
+
+## parents
+
+One ordered edge per `(commit_hash, parent_number)` for reachable commits in `--rev`. Root commits produce zero rows. For `--rev A..B`, a commit's parent may fall outside the selected range. Use `parent_number = 1` for first-parent traversal or recursive CTEs over the commit graph.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| commit_hash | VARCHAR | Full child commit ID |
+| parent_number | INTEGER | 1-based parent order (1 is first parent) |
+| parent_hash | VARCHAR | Full parent commit ID |
+
+## tags
+
+One row per local `refs/tags/*` entry at scan time, independent of `--rev`. Covers both annotated and lightweight tags. Annotation metadata columns are NULL for lightweight tags. Nested annotated tags are peeled to the final non-tag object.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| tag_name | VARCHAR | Short tag name without `refs/tags/` prefix, unique in a scan |
+| tag_hash | VARCHAR | Full tag object ID for annotated tags, NULL for lightweight tags |
+| target_hash | VARCHAR | Full peeled target object ID |
+| target_type | VARCHAR | Peeled target object type (`commit`, `tree`, `blob`) |
+| tagger_name | VARCHAR | Tagger name for annotated tags, NULL otherwise |
+| tagger_email | VARCHAR | Tagger email without angle brackets, NULL otherwise |
+| tagged_at | TIMESTAMP | Tagger instant expressed in UTC, NULL otherwise |
+| message | VARCHAR | Full annotation message for annotated tags, NULL otherwise |
+
+## Table functions
+
+`askgit schema --json` lists parameterized Git primitives under `table_functions`.
+
+### diff(base, head)
+
+Net path changes between two resolved trees (`base` to `head`), including changes introduced by merges. Both arguments accept any single commit, branch, tag or tree revision. Moves appear as `D` and `A` (`--no-renames`). Primary key is `path`. Selecting only `path` skips raw metadata and line diffs.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path |
+| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change |
+| old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
+| old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
+| additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+
+### blame(path, rev := NULL)
+
+One row per line of `path` at `rev` (defaulting to the pinned tip of `--rev`). Returns zero rows for an empty file or unborn HEAD when `rev` is omitted. Fails if `path` does not exist or is not a file. In a shallow clone, Git attributes older lines to boundary commits.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| line_no | INTEGER | 1-based line number in the target revision (key) |
+| commit_hash | VARCHAR | Full originating commit ID |
+| original_line_no | INTEGER | 1-based line number in the originating commit |
+| original_path | VARCHAR | Path in the originating commit |
+| line | VARCHAR | Line text without trailing LF |
+
+### read_file(path, rev := NULL, max_bytes := 1048576)
+
+One row for a single tracked UTF-8 blob at `rev` (defaulting to the pinned tip of `--rev`). Returns zero rows on unborn HEAD when `rev` is omitted. Rejects missing paths, directories, submodules (gitlinks), invalid UTF-8 blobs and blobs exceeding `max_bytes` (default 1 MiB, hard cap 16 MiB). Selecting only metadata columns (`path`, `object_hash`, `size`) skips reading the blob contents.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Requested repository-relative path (key) |
+| object_hash | VARCHAR | Full blob object ID |
+| size | BIGINT | Exact blob size in bytes |
+| content | VARCHAR | UTF-8 blob contents |
+
+## Machine output
+
+- `--json` emits a single object with version 1, the canonical directory supplied as repo, resolved revision or null, columns with Arrow type descriptions, and rows keyed by result name. Alias expressions explicitly. Nulls, booleans and ordinary numbers are JSON primitives. Timestamps are ISO 8601 with a Z suffix. Exact decimals, oversized integers and complex values can be strings.
+- `--jsonl` emits one compact JSON object per row (NDJSON) using the same value encoding without the outer envelope.
+- `--tsv` emits a header row followed by tab-separated rows, escaping `\`, tabs, CR and LF so every row stays single-line, with NULL rendered as an empty field.
+- `--csv` emits RFC 4180 comma-separated values with a header row, quoting fields containing commas, quotes or line breaks, with NULL rendered as an empty field.
+
+Prefer scalar result columns. Results are never silently truncated. Bound large responses in SQL. On a runtime error discard stdout and check the exit code and stderr.
+
+## Potential future additions
+
+Potential additions include opt-in rename following, mailmap identities and patch search. A file listing should never implicitly read blob contents.
