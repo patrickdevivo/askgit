@@ -1,10 +1,8 @@
-# AskGit
+# `askgit`
 
-Query any local Git repository with SQL.
+`askgit` is a CLI for querying git history and file contents with SQL. DuckDB queries the streaming output of native `git` commands. Point it at any checkout or bare repo and run a query.
 
-AskGit streams native `git` commands directly into an in-memory DuckDB engine—point it at any checkout or bare repo and run a query with zero setup.
-
-![AskGit demo querying kubernetes/kubernetes with SQL](assets/demo.gif)
+![askgit demo querying kubernetes/kubernetes with SQL](assets/demo.gif)
 
 ## Install
 
@@ -20,11 +18,11 @@ Or build from source with Cargo (requires Rust 1.88+ and a C++ toolchain):
 cargo install --git https://github.com/patrickdevivo/askgit --locked
 ```
 
-## Why AskGit?
+## Why `askgit`?
 
 - **SQL beats `git log | awk | sort | uniq -c`** — Groupings, rankings, time buckets, co-change analysis, and joins across history, files, and blame become a single readable query.
 - **Full DuckDB power** — Use CTEs, `QUALIFY`, window functions, `regexp_matches`, date math, and `json_extract_string` on tracked files at any revision.
-- **Fast and lazy** — AskGit translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
+- **Fast and lazy** — `askgit` translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
 - **Built for terminals, scripts, and agents** — Renders clean tables by default, or switches to `--json`, `--jsonl`, `--tsv`, or `--csv` for pipelines and LLMs.
 - **Read-only by design** — Runs directly against any local checkout, subdirectory, or bare repository without writing to it. DuckDB external access, disk spilling, and extension autoloading are disabled, and queries execute inside a single read-only `SELECT` (intended for trusted local repositories).
 
@@ -156,7 +154,7 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 
 Run `askgit --help` for a compact cheat sheet or `askgit schema --json` for full column types and descriptions.
 
-## Using AskGit with coding agents
+## Using `askgit` with coding agents
 
 Instead of chaining brittle `git log` shell pipelines, a coding agent can answer multi-commit questions in a single structured query—with `--tsv` or `--jsonl` to keep token usage low, or `--json` when column types and pinned revisions matter.
 
