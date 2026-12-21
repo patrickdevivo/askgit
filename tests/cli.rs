@@ -1236,3 +1236,76 @@ fn errors_formatting_file_stdin_and_special_types() {
         );
     }
 }
+
+#[test]
+fn bundled_json_extension_works_and_blocks_file_reads() {
+    let tmp = repo();
+    let r = tmp.path();
+    std::fs::write(
+        r.join("package.json"),
+        r#"{"name":"demo","version":"1.2.3","deps":["a","b"]}"#,
+    )
+    .unwrap();
+    git(r, &["add", "package.json"]);
+    git(r, &["commit", "-m", "v1"]);
+
+    std::fs::write(
+        r.join("package.json"),
+        r#"{"name":"demo","version":"2.0.0","deps":["a","b","c"]}"#,
+    )
+    .unwrap();
+    git(r, &["add", "package.json"]);
+    git(r, &["commit", "-m", "v2"]);
+
+    let current_sql = "select json_extract_string(content, '$.name') as name, \
+                       content->>'$.version' as version, \
+                       json_array_length(content, '$.deps') as dep_count, \
+                       json_valid(content) as valid \
+                       from read_file('package.json')";
+    let current = query(r, &[current_sql]);
+    assert_eq!(
+        current["rows"],
+        json!([{
+            "name": "demo",
+            "version": "2.0.0",
+            "dep_count": 3,
+            "valid": true
+        }])
+    );
+
+    let prev_sql = "select content->>'$.version' as version, \
+                    json_extract(content, '$.name') as raw_name \
+                    from read_file('package.json', 'HEAD~1')";
+    let prev = query(r, &[prev_sql]);
+    assert_eq!(
+        prev["rows"],
+        json!([{"version": "1.2.3", "raw_name": "\"demo\""}])
+    );
+
+    let version_sql = "select json_extract_string(content, '$.version') as v \
+                       from read_file('package.json')";
+    for flag in ["--tsv", "--csv", "--jsonl"] {
+        let out = run(r, &[flag, version_sql]);
+        assert!(
+            out.status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(std::str::from_utf8(&out.stdout).unwrap().contains("2.0.0"));
+    }
+
+    // Bundling json must not allow reading local files directly; external access stays disabled.
+    let path = r.join("package.json");
+    for fn_name in ["read_json", "read_json_auto"] {
+        let sql = format!("select * from {fn_name}('{}')", path.display());
+        let blocked = run(r, &["--json", &sql]);
+        assert!(!blocked.status.success(), "{fn_name} should be blocked");
+        assert!(blocked.stdout.is_empty());
+        let err: Value = serde_json::from_slice(&blocked.stderr).unwrap();
+        let msg = err["error"].as_str().unwrap().to_lowercase();
+        assert!(
+            msg.contains("disabled by configuration"),
+            "unexpected error for {fn_name}: {err}"
+        );
+    }
+}

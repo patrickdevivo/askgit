@@ -5,7 +5,7 @@ description: Query local Git history, diffs, blame, tags, and tracked files with
 
 # AskGit
 
-Use `askgit` when a Git question needs grouping, joining, window functions, regex filtering, or structured aggregation over history, diffs, blame, or tracked files. For single-commit patch inspection (`git show <hash>`) or working-tree state (`git status`, `git diff`), prefer native `git`.
+Use `askgit` when a Git question needs grouping, joining, window functions, regex filtering, JSON extraction (`json_extract_string`, `->>`), or structured aggregation over history, diffs, blame, or tracked files. For single-commit patch inspection (`git show <hash>`) or working-tree state (`git status`, `git diff`), prefer native `git`.
 
 ## Discover the schema
 
