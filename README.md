@@ -1,6 +1,6 @@
 # `askgit`
 
-`askgit` is a CLI for querying git history and file contents with SQL. DuckDB queries the streaming output of native `git` commands. Point it at any checkout or bare repo and run a query.
+`askgit` is a CLI for querying git history and file contents with SQL. It uses DuckDB to execute queries against the streaming output of native `git` commands. Point it at any checkout or bare repo and run a query and see results.
 
 ![askgit demo querying kubernetes/kubernetes with SQL](assets/demo.gif)
 
@@ -20,11 +20,11 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 
 ## Why `askgit`?
 
-- **SQL for complex Git questions** — Makes pipelines like `git log | awk | sort | uniq -c` easier to work with and more flexible—groupings, rankings, time buckets, co-change analysis, and joins across history, files, and blame become a single readable query.
-- **Full DuckDB power** — Use CTEs, `QUALIFY`, window functions, `regexp_matches`, date math, and `json_extract_string` on tracked files at any revision.
-- **Fast and lazy** — `askgit` translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
-- **Built for terminals, scripts, and agents** — Renders clean tables by default, or switches to `--json`, `--jsonl`, `--tsv`, or `--csv` for pipelines and LLMs.
-- **Read-only by design** — Runs directly against any local checkout, subdirectory, or bare repository without writing to it. DuckDB external access, disk spilling, and extension autoloading are disabled, and queries execute inside a single read-only `SELECT` (intended for trusted local repositories).
+- **SQL for complex Git questions:** Makes pipelines like `git log | awk | sort | uniq -c` easier to work with and more flexible. Groupings, rankings, time buckets, co-change analysis, and joins across history, files, and blame become a single readable query.
+- **Full DuckDB power:** Use CTEs, `QUALIFY`, window functions, `regexp_matches`, date math, and `json_extract_string` on tracked files at any revision.
+- **Fast and lazy:** `askgit` translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
+- **Built for terminals, scripts, and agents:** Renders clean tables by default, or switches to `--json`, `--jsonl`, `--tsv`, or `--csv` for pipelines and LLMs.
+- **Read-only by design:** Runs directly against any local checkout, subdirectory, or bare repository without writing to it. DuckDB external access, disk spilling, and extension autoloading are disabled, and queries execute inside a single read-only `SELECT` (intended for trusted local repositories).
 
 ## What you can query
 
@@ -156,7 +156,7 @@ Run `askgit --help` for a compact cheat sheet or `askgit schema --json` for full
 
 ## Using `askgit` with coding agents
 
-Instead of chaining brittle `git log` shell pipelines, a coding agent can answer multi-commit questions in a single structured query—with `--tsv` or `--jsonl` to keep token usage low, or `--json` when column types and pinned revisions matter.
+Instead of chaining brittle `git log` shell pipelines, a coding agent can answer multi-commit questions in a single structured query. Use `--tsv` or `--jsonl` to keep token usage low, or `--json` when column types and pinned revisions matter.
 
 Install the bundled agent skill from [skills/askgit/SKILL.md](skills/askgit/SKILL.md):
 
@@ -177,4 +177,4 @@ See [DESIGN.md](DESIGN.md) for architecture details and [benches/README.md](benc
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
