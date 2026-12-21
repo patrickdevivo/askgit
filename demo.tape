@@ -1,6 +1,7 @@
-# Record a short AskGit demo GIF with Charm VHS (https://github.com/charmbracelet/vhs).
-# Run from inside any Git repository with at least 20 commits:
-#   vhs /path/to/askgit/demo.tape
+# Record an AskGit demo GIF against kubernetes/kubernetes with Charm VHS
+# (https://github.com/charmbracelet/vhs):
+#   git clone --bare https://github.com/kubernetes/kubernetes.git /tmp/kubernetes.git
+#   cd /tmp/kubernetes.git && vhs /path/to/askgit/demo.tape
 
 Output demo.gif
 
@@ -17,7 +18,7 @@ Set Theme "Catppuccin Mocha"
 Set TypingSpeed 20ms
 
 Hide
-Type `export PS1="$ " PS2=""`
+Type `export PS1="kubernetes $ " PS2=""`
 Enter
 Type "clear"
 Enter
@@ -25,34 +26,34 @@ Sleep 200ms
 Show
 
 Sleep 400ms
-Type "# Which current files change most often?"
+Type "# Commits and contributors per year across all of Kubernetes history"
 Enter
 Sleep 400ms
 Type `askgit "`
 Enter
-Type `  SELECT path, count(*) AS commits, count(DISTINCT author_email) AS authors`
+Type `  SELECT year(committed_at) AS yr,`
 Enter
-Type `  FROM changes JOIN files USING (path) JOIN commits USING (commit_hash)`
+Type `         count(*) AS commits,`
 Enter
-Type `  GROUP BY path ORDER BY commits DESC`
+Type `         count(DISTINCT author_email) AS authors`
 Enter
-Type `  LIMIT 5"`
+Type `  FROM commits WHERE parent_count < 2`
+Enter
+Type `  GROUP BY yr ORDER BY yr DESC LIMIT 5"`
 Enter
 Sleep 4s
 
 Ctrl+L
 Sleep 300ms
-Type "# Biggest file changes in the last 20 commits"
+Type "# Hottest files in the v1.37.0..v1.38.0 release"
 Enter
 Sleep 400ms
-Type `askgit "`
+Type `askgit --rev v1.37.0..v1.38.0 "`
 Enter
-Type `  SELECT status, path, additions, deletions`
+Type `  SELECT path, count(*) AS commits, count(DISTINCT author_email) AS authors`
 Enter
-Type `  FROM diff('HEAD~20', 'HEAD')`
+Type `  FROM changes JOIN files USING (path) JOIN commits USING (commit_hash)`
 Enter
-Type `  ORDER BY coalesce(additions, 0) + coalesce(deletions, 0) DESC`
-Enter
-Type `  LIMIT 5"`
+Type `  GROUP BY path ORDER BY commits DESC LIMIT 5"`
 Enter
 Sleep 4s
