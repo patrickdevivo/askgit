@@ -65,21 +65,24 @@ struct Cli {
     #[arg(long, default_value = "HEAD")]
     rev: String,
     /// Emit a JSON result with column metadata and full object IDs
-    #[arg(long, conflicts_with_all = ["jsonl", "tsv", "csv"])]
+    #[arg(long, conflicts_with_all = ["jsonl", "tsv", "csv", "expanded"])]
     json: bool,
     /// Emit one compact JSON object per row (NDJSON)
-    #[arg(long, conflicts_with_all = ["json", "tsv", "csv"])]
+    #[arg(long, conflicts_with_all = ["json", "tsv", "csv", "expanded"])]
     jsonl: bool,
     /// Emit tab-separated values with a header row
-    #[arg(long, conflicts_with_all = ["json", "jsonl", "csv"])]
+    #[arg(long, conflicts_with_all = ["json", "jsonl", "csv", "expanded"])]
     tsv: bool,
     /// Emit RFC 4180 comma-separated values with a header row
-    #[arg(long, conflicts_with_all = ["json", "jsonl", "tsv"])]
+    #[arg(long, conflicts_with_all = ["json", "jsonl", "tsv", "expanded"])]
     csv: bool,
+    /// Emit one field per line in vertical record format
+    #[arg(short = 'x', long, conflicts_with_all = ["json", "jsonl", "tsv", "csv"])]
+    expanded: bool,
     /// Read the SQL query from a file, or "-" for stdin
     #[arg(short = 'f', long, value_name = "PATH", conflicts_with = "query")]
     file: Option<PathBuf>,
-    /// A single DuckDB SELECT query, "-" for stdin, or "schema" to list fields
+    /// A single DuckDB SELECT query, "-" for stdin, "schema", or "version"
     #[arg(value_name = "SQL", required_unless_present = "file")]
     query: Option<String>,
 }
@@ -94,6 +97,8 @@ impl Cli {
             Format::Tsv
         } else if self.csv {
             Format::Csv
+        } else if self.expanded {
+            Format::Expanded
         } else {
             Format::Table
         }
@@ -128,6 +133,8 @@ fn run(cli: &Cli) -> Result<()> {
     let mut out = BufWriter::new(io::stdout().lock());
     if cli.file.is_none() && cli.query.as_deref() == Some("schema") {
         output::schema(&mut out, format)?;
+    } else if cli.file.is_none() && cli.query.as_deref() == Some("version") {
+        output::version(&mut out, format)?;
     } else {
         let sql = cli.load_sql()?;
         ensure!(!sql.contains('\0'), "SQL contains a NUL byte");

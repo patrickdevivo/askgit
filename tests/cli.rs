@@ -1309,3 +1309,46 @@ fn bundled_json_extension_works_and_blocks_file_reads() {
         );
     }
 }
+
+#[test]
+fn expanded_output_and_version_command() {
+    // askgit version works outside any git repository.
+    let non_repo = tempfile::tempdir().unwrap();
+    let v_plain = run(non_repo.path(), &["version"]);
+    assert!(v_plain.status.success());
+    assert_eq!(
+        std::str::from_utf8(&v_plain.stdout).unwrap(),
+        format!("askgit {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let v_json = query(non_repo.path(), &["version"]);
+    assert_eq!(v_json, json!({"version": env!("CARGO_PKG_VERSION")}));
+
+    // -x / --expanded renders vertical records with multiline values and NULLs.
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "first\n\nbody line"]);
+    let id = git(r, &["rev-parse", "HEAD"]);
+    let out = run(
+        r,
+        &[
+            "-x",
+            "select commit_hash, subject, message, null as extra from commits",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(text.contains("─[ RECORD 1 ]"));
+    assert!(text.contains(&format!("commit_hash │ {id}")));
+    assert!(text.contains("subject     │ first"));
+    assert!(text.contains("message     │ first\n            │ \n            │ body line"));
+    assert!(text.contains("extra       │ NULL"));
+
+    // Empty result in expanded mode prints (0 rows).
+    let empty = run(r, &["--expanded", "select 1 as n where false"]);
+    assert!(empty.status.success());
+    assert_eq!(std::str::from_utf8(&empty.stdout).unwrap(), "(0 rows)\n");
+}
