@@ -1,7 +1,7 @@
 # Record an AskGit demo GIF against kubernetes/kubernetes with Charm VHS
 # (https://github.com/charmbracelet/vhs):
 #   git clone --bare https://github.com/kubernetes/kubernetes.git /tmp/kubernetes.git
-#   cd /tmp/kubernetes.git && vhs /path/to/askgit/demo.tape
+#   cd /tmp/kubernetes.git && vhs -o /path/to/askgit/assets/demo.gif /path/to/askgit/demo.tape
 
 Output demo.gif
 

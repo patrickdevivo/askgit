@@ -4,30 +4,7 @@ Query any local Git repository with SQL.
 
 AskGit streams native `git` commands directly into an in-memory DuckDB engine—point it at any checkout or bare repo and run a query with zero setup.
 
-```sh
-askgit "
-  SELECT path,
-         count(*) AS commits,
-         count(DISTINCT author_email) AS authors
-  FROM changes
-  JOIN files USING (path)
-  JOIN commits USING (commit_hash)
-  GROUP BY path
-  ORDER BY commits DESC
-  LIMIT 5"
-```
-
-```text
-┌─────────────────────────┬─────────┬─────────┐
-│ path                    ┆ commits ┆ authors │
-╞═════════════════════════╪═════════╪═════════╡
-│ src/api/router.ts       ┆ 48      ┆ 7       │
-│ src/db/queries.ts       ┆ 39      ┆ 5       │
-│ src/auth/session.ts     ┆ 31      ┆ 4       │
-│ src/billing/checkout.ts ┆ 24      ┆ 4       │
-│ package.json            ┆ 19      ┆ 6       │
-└─────────────────────────┴─────────┴─────────┘
-```
+![AskGit demo querying kubernetes/kubernetes with SQL](assets/demo.gif)
 
 ## Install
 
