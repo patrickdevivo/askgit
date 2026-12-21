@@ -1304,7 +1304,7 @@ fn bundled_json_extension_works_and_blocks_file_reads() {
         let err: Value = serde_json::from_slice(&blocked.stderr).unwrap();
         let msg = err["error"].as_str().unwrap().to_lowercase();
         assert!(
-            msg.contains("external"),
+            msg.contains("disabled by configuration"),
             "unexpected error for {fn_name}: {err}"
         );
     }
