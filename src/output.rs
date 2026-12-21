@@ -24,10 +24,21 @@ use std::{io::Write, sync::Arc};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
     Table,
+    Expanded,
     Json,
     Jsonl,
     Tsv,
     Csv,
+}
+
+pub fn version(out: &mut impl Write, format: Format) -> Result<()> {
+    let v = env!("CARGO_PKG_VERSION");
+    match format {
+        Format::Json | Format::Jsonl => writeln!(out, "{}", json!({"version": v}))?,
+        Format::Tsv | Format::Csv => writeln!(out, "version\n{v}")?,
+        Format::Table | Format::Expanded => writeln!(out, "askgit {v}")?,
+    }
+    Ok(())
 }
 
 pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
@@ -95,7 +106,7 @@ pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
                 }
             }
         }
-        Format::Table => {
+        Format::Table | Format::Expanded => {
             for table in tables {
                 print_schema(out, table)?;
             }
@@ -144,6 +155,360 @@ fn visible(s: &str) -> String {
         }
     }
     text
+}
+
+fn visible_multiline(s: &str) -> String {
+    let trimmed = s.strip_suffix('\n').unwrap_or(s);
+    let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
+    let mut text = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if c == '\n' {
+            text.push('\n');
+        } else if c.is_control() {
+            text.extend(c.escape_default());
+        } else {
+            text.push(c);
+        }
+    }
+    text
+}
+
+fn char_width(c: char) -> usize {
+    let cp = c as u32;
+    if cp == 0 {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
+fn display_width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
+fn truncate_cell(s: &str, max_w: usize) -> String {
+    if display_width(s) <= max_w {
+        return s.to_owned();
+    }
+    if max_w == 0 {
+        return String::new();
+    }
+    if max_w == 1 {
+        return "…".to_owned();
+    }
+    let mut out = String::new();
+    let mut width = 0;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if width + cw > max_w - 1 {
+            break;
+        }
+        out.push(c);
+        width += cw;
+    }
+    out.push('…');
+    out
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+))]
+fn ioctl_width() -> Option<usize> {
+    use std::os::fd::AsRawFd;
+
+    #[repr(C)]
+    struct Winsize {
+        _ws_row: u16,
+        ws_col: u16,
+        _ws_xpixel: u16,
+        _ws_ypixel: u16,
+    }
+
+    #[cfg(target_os = "linux")]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+    #[cfg(not(target_os = "linux"))]
+    const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+
+    unsafe extern "C" {
+        fn ioctl(fd: std::ffi::c_int, request: std::ffi::c_ulong, ...) -> std::ffi::c_int;
+    }
+
+    let mut ws = Winsize {
+        _ws_row: 0,
+        ws_col: 0,
+        _ws_xpixel: 0,
+        _ws_ypixel: 0,
+    };
+    let fd = std::io::stdout().as_raw_fd();
+    // SAFETY: TIOCGWINSZ writes a Winsize struct for the given terminal file descriptor.
+    let ok = unsafe { ioctl(fd, TIOCGWINSZ, &mut ws) == 0 };
+    (ok && ws.ws_col > 0).then_some(ws.ws_col as usize)
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd"
+)))]
+fn ioctl_width() -> Option<usize> {
+    None
+}
+
+fn terminal_width() -> Option<usize> {
+    use std::io::IsTerminal;
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    ioctl_width()
+        .or_else(|| {
+            std::env::var("COLUMNS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .filter(|&w| w > 0)
+        })
+        .or(Some(80))
+}
+
+fn table_width(widths: &[usize]) -> usize {
+    widths.iter().sum::<usize>() + 3 * widths.len() + 1
+}
+
+fn fit_widths(natural: &[usize], floors: &[usize], budget: usize) -> Vec<usize> {
+    let mut widths = natural.to_vec();
+    let mut total: usize = widths.iter().sum();
+    while total > budget {
+        let Some(max_w) = widths
+            .iter()
+            .zip(floors)
+            .filter_map(|(&w, &f)| (w > f).then_some(w))
+            .max()
+        else {
+            break;
+        };
+        let mut shrunk = false;
+        for (w, &f) in widths.iter_mut().zip(floors) {
+            if *w == max_w && *w > f && total > budget {
+                *w -= 1;
+                total -= 1;
+                shrunk = true;
+            }
+        }
+        if !shrunk {
+            break;
+        }
+    }
+    widths
+}
+
+fn render_table(
+    out: &mut impl Write,
+    headers: &[String],
+    rows: &[Vec<String>],
+    max_width: Option<usize>,
+) -> Result<()> {
+    if headers.is_empty() {
+        return Ok(());
+    }
+    let header_w: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
+    let mut natural_w = header_w.clone();
+    for row in rows {
+        for (w, cell) in natural_w.iter_mut().zip(row) {
+            *w = (*w).max(display_width(cell));
+        }
+    }
+
+    let mut table = Table::new();
+    table.load_preset(UTF8_FULL_CONDENSED);
+
+    let Some(limit) = max_width.filter(|&w| table_width(&natural_w) > w) else {
+        table.set_header(headers);
+        for row in rows {
+            table.add_row(row);
+        }
+        writeln!(out, "{table}")?;
+        return Ok(());
+    };
+
+    let floors: Vec<usize> = natural_w
+        .iter()
+        .zip(&header_w)
+        .map(|(&nat, &hdr)| nat.min(hdr.max(10)))
+        .collect();
+
+    if headers.len() == 1 || table_width(&floors) <= limit {
+        let budget = limit.saturating_sub(3 * headers.len() + 1).max(1);
+        let floor_sum: usize = floors.iter().sum();
+        let active_floors = if floor_sum <= budget {
+            floors
+        } else {
+            vec![1; headers.len()]
+        };
+        let widths = fit_widths(&natural_w, &active_floors, budget);
+        table.set_header(
+            headers
+                .iter()
+                .zip(&widths)
+                .map(|(h, &w)| truncate_cell(h, w)),
+        );
+        for row in rows {
+            table.add_row(
+                row.iter()
+                    .zip(&widths)
+                    .map(|(c, &w)| truncate_cell(c, w))
+                    .collect::<Vec<_>>(),
+            );
+        }
+        writeln!(out, "{table}")?;
+        return Ok(());
+    }
+
+    // Too many columns to fit cleanly: keep outer columns and elide the middle with "…".
+    let slot_cost = |c: usize| natural_w[c].min(header_w[c].max(14)) + 3;
+    let avail = limit.saturating_sub(5);
+    let mut left = vec![0usize];
+    let mut right = Vec::new();
+    let mut used = slot_cost(0);
+    let mut l = 1usize;
+    let mut r = headers.len() - 1;
+    let mut pick_right = true;
+    while l <= r && left.len() + right.len() + 1 < headers.len() {
+        let mut progressed = false;
+        for _ in 0..2 {
+            let candidate = if pick_right { r } else { l };
+            let cost = slot_cost(candidate);
+            if used + cost <= avail {
+                used += cost;
+                if pick_right {
+                    right.push(r);
+                    r = r.saturating_sub(1);
+                } else {
+                    left.push(l);
+                    l += 1;
+                }
+                pick_right = !pick_right;
+                progressed = true;
+                break;
+            }
+            pick_right = !pick_right;
+        }
+        if !progressed {
+            break;
+        }
+    }
+    right.reverse();
+
+    let kept_count = left.len() + right.len();
+    let hidden = headers.len() - kept_count;
+    let displayed = kept_count + 1;
+    let budget = limit.saturating_sub(3 * displayed + 2).max(kept_count);
+
+    let kept: Vec<usize> = left.iter().chain(&right).copied().collect();
+    let kept_nat: Vec<usize> = kept.iter().map(|&c| natural_w[c]).collect();
+    let kept_hdr: Vec<usize> = kept.iter().map(|&c| header_w[c]).collect();
+    let kept_floors = if kept_hdr.iter().sum::<usize>() <= budget {
+        kept_hdr
+    } else {
+        vec![1; kept_count]
+    };
+    let kept_widths = fit_widths(&kept_nat, &kept_floors, budget);
+    let (left_w, right_w) = kept_widths.split_at(left.len());
+
+    let mut hdr_cells = Vec::with_capacity(displayed);
+    for (&c, &w) in left.iter().zip(left_w) {
+        hdr_cells.push(truncate_cell(&headers[c], w));
+    }
+    hdr_cells.push("…".to_owned());
+    for (&c, &w) in right.iter().zip(right_w) {
+        hdr_cells.push(truncate_cell(&headers[c], w));
+    }
+    table.set_header(hdr_cells);
+
+    for row in rows {
+        let mut cells = Vec::with_capacity(displayed);
+        for (&c, &w) in left.iter().zip(left_w) {
+            cells.push(truncate_cell(&row[c], w));
+        }
+        cells.push("…".to_owned());
+        for (&c, &w) in right.iter().zip(right_w) {
+            cells.push(truncate_cell(&row[c], w));
+        }
+        table.add_row(cells);
+    }
+
+    writeln!(out, "{table}")?;
+    let row_word = if rows.len() == 1 { "row" } else { "rows" };
+    writeln!(
+        out,
+        "({} {row_word}, {} columns: {hidden} hidden; use -x for vertical view or --json for full output)",
+        rows.len(),
+        headers.len()
+    )?;
+    Ok(())
+}
+
+fn render_expanded(
+    out: &mut impl Write,
+    result: Arrow<'_>,
+    headers: &[String],
+    term_width: Option<usize>,
+) -> Result<()> {
+    let label_width = headers.iter().map(|h| display_width(h)).max().unwrap_or(0);
+    let rule_width = term_width.unwrap_or(72).clamp(40, 100);
+    let blank = " ".repeat(label_width);
+    let mut record = 0usize;
+    for batch in result {
+        for row in 0..batch.num_rows() {
+            record += 1;
+            let title = format!("─[ RECORD {record} ]");
+            let dashes = rule_width.saturating_sub(display_width(&title)).max(3);
+            writeln!(out, "{title}{}", "─".repeat(dashes))?;
+            for (header, col) in headers.iter().zip(batch.columns()) {
+                let text = match value(col.as_ref(), row)? {
+                    Value::String(s) => visible_multiline(&s),
+                    Value::Null => "NULL".into(),
+                    v => v.to_string(),
+                };
+                let pad = " ".repeat(label_width.saturating_sub(display_width(header)));
+                let mut lines = text.split('\n');
+                let first_line = lines.next().unwrap_or("");
+                writeln!(out, "{header}{pad} │ {first_line}")?;
+                for line in lines {
+                    writeln!(out, "{blank} │ {line}")?;
+                }
+            }
+        }
+    }
+    if record == 0 {
+        writeln!(out, "(0 rows)")?;
+    }
+    Ok(())
 }
 
 // Keep every TSV row single-line and unambiguous when values contain tabs, newlines or backslashes.
@@ -351,7 +716,15 @@ pub fn render(
     } else {
         Vec::new()
     };
-    let mut table = Table::new();
+    let headers: Vec<String> = if matches!(format, Format::Table | Format::Expanded) {
+        fields.iter().map(|f| visible(f.name())).collect()
+    } else {
+        Vec::new()
+    };
+    if format == Format::Expanded {
+        return render_expanded(out, result, &headers, terminal_width());
+    }
+    let mut table_rows: Vec<Vec<String>> = Vec::new();
     match format {
         Format::Json => {
             let columns: Vec<_> = fields
@@ -366,7 +739,7 @@ pub fn render(
                 json!(columns)
             )?;
         }
-        Format::Jsonl => {}
+        Format::Jsonl | Format::Table | Format::Expanded => {}
         Format::Tsv => {
             for (i, field) in fields.iter().enumerate() {
                 if i != 0 {
@@ -384,11 +757,6 @@ pub fn render(
                 write_csv_escaped(out, field.name())?;
             }
             out.write_all(b"\n")?;
-        }
-        Format::Table => {
-            table
-                .load_preset(UTF8_FULL_CONDENSED)
-                .set_header(fields.iter().map(|f| visible(f.name())));
         }
     }
     let mut first = true;
@@ -436,15 +804,115 @@ pub fn render(
                             })
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    table.add_row(cells);
+                    table_rows.push(cells);
                 }
+                Format::Expanded => unreachable!(),
             }
         }
     }
     match format {
         Format::Json => writeln!(out, "]}}")?,
-        Format::Jsonl | Format::Tsv | Format::Csv => {}
-        Format::Table => writeln!(out, "{table}")?,
+        Format::Jsonl | Format::Tsv | Format::Csv | Format::Expanded => {}
+        Format::Table => render_table(out, &headers, &table_rows, terminal_width())?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_strings(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn narrow_table_renders_without_elision() {
+        let headers = to_strings(&["path", "commits"]);
+        let rows = vec![to_strings(&["src/main.rs", "42"])];
+        let mut buf = Vec::new();
+        render_table(&mut buf, &headers, &rows, Some(80)).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("src/main.rs"));
+        assert!(!out.contains('…'));
+        assert!(!out.contains("hidden"));
+    }
+
+    #[test]
+    fn wide_cells_truncate_to_fit_terminal_width() {
+        let headers = to_strings(&["commit_hash", "subject", "message"]);
+        let rows = vec![to_strings(&[
+            "23b323cf75455c3208fcb5b3880183437539b6df",
+            "Release v1.1.0 with bundled DuckDB json support",
+            &"x".repeat(200),
+        ])];
+        let mut buf = Vec::new();
+        render_table(&mut buf, &headers, &rows, Some(90)).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        for line in out.lines() {
+            assert!(
+                display_width(line) <= 90,
+                "line exceeded 90 cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(out.contains('…'));
+        assert!(!out.contains("hidden"));
+    }
+
+    #[test]
+    fn many_columns_elide_middle_with_footer_hint() {
+        let headers = to_strings(&[
+            "commit_hash",
+            "tree_hash",
+            "parent_count",
+            "author_name",
+            "author_email",
+            "authored_at",
+            "committer_name",
+            "committer_email",
+            "committed_at",
+            "subject",
+            "message",
+        ]);
+        let rows = vec![to_strings(&[
+            "23b323cf75455c3208fcb5b3880183437539b6df",
+            "73c99355e00ea718ef52ea8e66030f543dd3fb5b",
+            "1",
+            "Patrick DeVivo",
+            "patrick@example.org",
+            "2026-12-21T03:49:23Z",
+            "Patrick DeVivo",
+            "patrick@example.org",
+            "2026-12-21T03:49:23Z",
+            "Release v1.1.0",
+            "Release v1.1.0\\n\\nFull body here",
+        ])];
+        let mut buf = Vec::new();
+        render_table(&mut buf, &headers, &rows, Some(100)).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        let footer = lines.last().unwrap();
+        assert!(footer.contains("hidden"));
+        assert!(footer.contains("-x"));
+        for line in &lines[..lines.len() - 1] {
+            assert!(
+                display_width(line) <= 100,
+                "table line exceeded 100 cols ({}): {line}",
+                display_width(line)
+            );
+        }
+        assert!(out.contains("commit_hash"));
+        assert!(out.contains("message"));
+        assert!(out.contains(" ┆ … ┆ "));
+    }
+
+    #[test]
+    fn multiline_sanitizer_preserves_newlines_and_escapes_controls() {
+        assert_eq!(
+            visible_multiline("line1\r\nline2\x1b[31m\n"),
+            "line1\nline2\\u{1b}[31m"
+        );
+        assert_eq!(visible_multiline("safe\rfake"), "safe\\rfake");
+    }
 }
