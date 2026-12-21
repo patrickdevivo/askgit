@@ -20,7 +20,7 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 
 ## Why `askgit`?
 
-- **SQL beats `git log | awk | sort | uniq -c`** — Groupings, rankings, time buckets, co-change analysis, and joins across history, files, and blame become a single readable query.
+- **SQL for complex Git questions** — Makes pipelines like `git log | awk | sort | uniq -c` easier to work with and more flexible—groupings, rankings, time buckets, co-change analysis, and joins across history, files, and blame become a single readable query.
 - **Full DuckDB power** — Use CTEs, `QUALIFY`, window functions, `regexp_matches`, date math, and `json_extract_string` on tracked files at any revision.
 - **Fast and lazy** — `askgit` translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
 - **Built for terminals, scripts, and agents** — Renders clean tables by default, or switches to `--json`, `--jsonl`, `--tsv`, or `--csv` for pipelines and LLMs.
