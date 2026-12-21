@@ -2,7 +2,7 @@
 
 Query any local Git repository with SQL.
 
-AskGit streams native `git` commands directly into an in-memory DuckDB engine—giving you joins, window functions, regex search, JSON extraction, and structured output across commits, diffs, blame, tags, and tracked files with zero setup.
+AskGit streams native `git` commands directly into an in-memory DuckDB engine—point it at any checkout or bare repo and run a query with zero setup.
 
 ```sh
 askgit "
@@ -18,15 +18,15 @@ askgit "
 ```
 
 ```text
-┌─────────────────┬─────────┬─────────┐
-│ path            │ commits │ authors │
-╞═════════════════╪═════════╪═════════╡
-│ src/changes.rs  │ 42      │ 6       │
-│ src/main.rs     │ 37      │ 5       │
-│ src/output.rs   │ 29      │ 4       │
-│ src/snapshot.rs │ 24      │ 4       │
-│ src/commits.rs  │ 19      │ 3       │
-└─────────────────┴─────────┴─────────┘
+┌─────────────────────────┬─────────┬─────────┐
+│ path                    │ commits │ authors │
+╞═════════════════════════╪═════════╪═════════╡
+│ src/api/router.ts       │ 48      │ 7       │
+│ src/db/queries.ts       │ 39      │ 5       │
+│ src/auth/session.ts     │ 31      │ 4       │
+│ src/billing/checkout.ts │ 24      │ 4       │
+│ package.json            │ 19      │ 6       │
+└─────────────────────────┴─────────┴─────────┘
 ```
 
 ## Install
@@ -49,7 +49,7 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 - **Full DuckDB power** — Use CTEs, `QUALIFY`, window functions, `regexp_matches`, date math, and `json_extract_string` on tracked files at any revision.
 - **Fast and lazy** — AskGit translates your `SELECT` into the lightest `git` invocation possible. Omit `additions`/`deletions` and Git skips diffing; omit `message` and Git skips commit bodies; add `LIMIT` and the `git` process stops early.
 - **Built for terminals, scripts, and agents** — Renders clean tables by default, or switches to `--json`, `--jsonl`, `--tsv`, or `--csv` for pipelines and LLMs.
-- **Read-only by design** — Runs directly against any local checkout, subdirectory, or bare repository without writing to it.
+- **Read-only by design** — Runs directly against any local checkout, subdirectory, or bare repository without writing to it. DuckDB external access, disk spilling, and extension autoloading are disabled, and queries execute inside a single read-only `SELECT` (intended for trusted local repositories).
 
 ## What you can query
 
@@ -69,88 +69,87 @@ Run `askgit schema` (or `askgit schema --json`) for the full column list, or see
 
 ## Examples
 
+Pass any query inline with `askgit "..."`, from a file with `askgit -f query.sql`, or over stdin with `askgit - <<'SQL'`.
+
 ### Commit activity by month
 
-```sh
-askgit "
-  SELECT strftime(committed_at, '%Y-%m') AS month,
-         count(*) AS commits,
-         count(DISTINCT author_email) AS authors
-  FROM commits
-  WHERE parent_count < 2
-  GROUP BY month
-  ORDER BY month DESC
-  LIMIT 12"
+```sql
+SELECT strftime(committed_at, '%Y-%m') AS month,
+       count(*) AS commits,
+       count(DISTINCT author_email) AS authors
+FROM commits
+WHERE parent_count < 2
+GROUP BY month
+ORDER BY month DESC
+LIMIT 12;
 ```
 
 ### Net diff between two revisions (including merges)
 
-```sh
-askgit --tsv "
-  SELECT status, path, additions, deletions
-  FROM diff('HEAD~20', 'HEAD')
-  ORDER BY coalesce(additions, 0) + coalesce(deletions, 0) DESC, path
-  LIMIT 20"
+```sql
+SELECT status, path, additions, deletions
+FROM diff('HEAD~20', 'HEAD')
+ORDER BY coalesce(additions, 0) + coalesce(deletions, 0) DESC, path
+LIMIT 20;
 ```
 
 ### What landed on a branch?
 
-```sh
-askgit --rev main..HEAD --tsv "
-  SELECT commit_hash, committed_at, author_name, subject
-  FROM commits
-  ORDER BY committed_at DESC, commit_hash"
+Run with `askgit --rev main..HEAD`:
+
+```sql
+SELECT commit_hash, committed_at, author_name, subject
+FROM commits
+ORDER BY committed_at DESC, commit_hash;
 ```
 
 ### Search commit messages with regex
 
-```sh
-askgit --json "
-  SELECT commit_hash, subject, committed_at
-  FROM commits
-  WHERE regexp_matches(message, 'workaround|regression|trade.off', 'i')
-  ORDER BY committed_at DESC, commit_hash
-  LIMIT 10"
+```sql
+SELECT commit_hash, subject, committed_at
+FROM commits
+WHERE regexp_matches(message, 'workaround|regression|trade.off', 'i')
+ORDER BY committed_at DESC, commit_hash
+LIMIT 10;
 ```
 
 ### Which files change together most often?
 
-```sh
-askgit --json "
-  WITH small_commits AS (
-    SELECT commit_hash, path
-    FROM changes
-    QUALIFY count(*) OVER (PARTITION BY commit_hash) <= 10
+```sql
+WITH small_commits AS (
+  SELECT commit_hash, path
+  FROM changes
+  QUALIFY count(*) OVER (PARTITION BY commit_hash) <= 10
+)
+SELECT path, count(*) AS shared_commits
+FROM small_commits
+JOIN files USING (path)
+WHERE path <> 'src/main.rs'
+  AND commit_hash IN (
+    SELECT commit_hash FROM small_commits WHERE path = 'src/main.rs'
   )
-  SELECT path, count(*) AS shared_commits
-  FROM small_commits
-  JOIN files USING (path)
-  WHERE path <> 'src/main.rs'
-    AND commit_hash IN (SELECT commit_hash FROM small_commits WHERE path = 'src/main.rs')
-  GROUP BY path
-  ORDER BY shared_commits DESC, path
-  LIMIT 10"
+GROUP BY path
+ORDER BY shared_commits DESC, path
+LIMIT 10;
 ```
 
 Capping paths per commit keeps large refactors from skewing results, and joining `files` limits matches to paths still present at the tip.
 
 ### Blame a file and join to commit metadata
 
-```sh
-askgit --jsonl "
-  SELECT b.line_no, c.author_name, c.committed_at, b.line
-  FROM blame('src/main.rs') b
-  JOIN commits c USING (commit_hash)
-  ORDER BY b.line_no
-  LIMIT 20"
+```sql
+SELECT b.line_no, c.author_name, c.committed_at, b.line
+FROM blame('src/main.rs') b
+JOIN commits c USING (commit_hash)
+ORDER BY b.line_no
+LIMIT 20;
 ```
 
 ### Query a tracked JSON file at any revision
 
-```sh
-askgit "
-  SELECT path, size, json_extract_string(content, '$.version') AS version
-  FROM read_file('package.json', 'HEAD~10')"
+```sql
+SELECT path, size, json_extract_string(content, '$.version') AS version
+FROM read_file('package.json', 'HEAD~10');
 ```
 
 ### Run saved queries or pipe from stdin
@@ -158,7 +157,10 @@ askgit "
 ```sh
 askgit -f examples/hot_files.sql
 askgit --tsv -f examples/contributors_by_year.sql
-echo "SELECT count(*) AS commits FROM commits" | askgit --jsonl -
+
+askgit --jsonl - <<'SQL'
+SELECT count(*) AS commits FROM commits
+SQL
 ```
 
 More ready-to-run queries live in [examples/](examples/) (including first-parent merge walks, annotated tag reports, and per-directory contributor rankings).
@@ -175,7 +177,7 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `--tsv` | Escaped tab-separated values with a header row |
 | `--csv` | RFC 4180 comma-separated values with a header row |
 
-Run `askgit --help` for a compact cheat sheet of all tables, functions, and columns.
+Run `askgit --help` for a compact cheat sheet or `askgit schema --json` for full column types and descriptions.
 
 ## Using AskGit with coding agents
 
@@ -186,8 +188,6 @@ Install the bundled agent skill from [skills/askgit/SKILL.md](skills/askgit/SKIL
 ```sh
 npx skills add patrickdevivo/askgit
 ```
-
-AskGit is a local developer tool intended for trusted repositories. DuckDB external access, disk spilling, and extension autoloading are disabled, and queries execute inside DuckDB's single-`SELECT` `query(?)` function.
 
 ## Development
 
