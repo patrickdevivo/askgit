@@ -8,8 +8,8 @@ Require askgit
 
 Set Shell "bash"
 Set FontSize 16
-Set Width 960
-Set Height 540
+Set Width 1120
+Set Height 520
 Set Padding 24
 Set WindowBar Colorful
 Set BorderRadius 8

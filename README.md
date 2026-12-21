@@ -19,13 +19,13 @@ askgit "
 
 ```text
 ┌─────────────────────────┬─────────┬─────────┐
-│ path                    │ commits │ authors │
+│ path                    ┆ commits ┆ authors │
 ╞═════════════════════════╪═════════╪═════════╡
-│ src/api/router.ts       │ 48      │ 7       │
-│ src/db/queries.ts       │ 39      │ 5       │
-│ src/auth/session.ts     │ 31      │ 4       │
-│ src/billing/checkout.ts │ 24      │ 4       │
-│ package.json            │ 19      │ 6       │
+│ src/api/router.ts       ┆ 48      ┆ 7       │
+│ src/db/queries.ts       ┆ 39      ┆ 5       │
+│ src/auth/session.ts     ┆ 31      ┆ 4       │
+│ src/billing/checkout.ts ┆ 24      ┆ 4       │
+│ package.json            ┆ 19      ┆ 6       │
 └─────────────────────────┴─────────┴─────────┘
 ```
 
