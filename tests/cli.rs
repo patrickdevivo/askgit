@@ -1546,7 +1546,10 @@ fn opt_in_renames_and_mailmap_flags() {
 
     // Default identities are raw; --mailmap canonicalizes via .mailmap.
     assert_eq!(
-        query(r, &["select distinct author_name, author_email from commits"])["rows"],
+        query(
+            r,
+            &["select distinct author_name, author_email from commits"]
+        )["rows"],
         json!([{"author_name": "Ada", "author_email": "ada@example.org"}])
     );
     assert_eq!(

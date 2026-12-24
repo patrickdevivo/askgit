@@ -498,8 +498,15 @@ impl Scan for Diff {
         signature: Some("diff(base, head, renames := false)"),
         key: &["path"],
         columns: &[
-            COLUMNS[2], COLUMNS[3], COLUMNS[4], COLUMNS[5], COLUMNS[6], COLUMNS[7], COLUMNS[8],
-            COLUMNS[9], COLUMNS[10],
+            COLUMNS[2],
+            COLUMNS[3],
+            COLUMNS[4],
+            COLUMNS[5],
+            COLUMNS[6],
+            COLUMNS[7],
+            COLUMNS[8],
+            COLUMNS[9],
+            COLUMNS[10],
         ],
         scope: "Net path changes between two resolved trees (base to head), including merge changes. Moves are D and A unless renames := true (or --renames).",
     };
