@@ -27,6 +27,8 @@ const STDERR_CAP: usize = 8192;
 pub struct History {
     pub repo: PathBuf,
     pub revision: Option<String>,
+    pub mailmap: bool,
+    pub renames: bool,
 }
 
 pub(crate) fn git(repo: &PathBuf) -> Command {
@@ -103,7 +105,12 @@ impl History {
             }
             None => resolve(spec)?,
         };
-        Ok(Self { repo, revision })
+        Ok(Self {
+            repo,
+            revision,
+            mailmap: false,
+            renames: false,
+        })
     }
 
     pub fn check_complete(&self) -> Result<()> {

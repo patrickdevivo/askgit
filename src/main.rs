@@ -29,17 +29,17 @@ const AFTER_HELP: &str = "\
 Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
   commits(commit_hash, tree_hash, parent_count, author_name, author_email, authored_at, committer_name, committer_email, committed_at, subject, message)
   parents(commit_hash, parent_number, parent_hash)
-  changes(commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
+  changes(commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
   files(path, object_hash, object_type, mode)
   refs(ref_name, object_hash, object_type, commit_hash)
   tags(tag_name, tag_hash, target_hash, target_type, tagger_name, tagger_email, tagged_at, message)
 
 Table functions:
-  diff(base, head) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
+  diff(base, head, renames := false) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
   blame(path, rev := NULL) -> (line_no, commit_hash, original_line_no, original_path, line)
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
   grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) -> (path, line_no, line)
-  search_diffs(pattern, regex := false, ignore_case := false) -> (commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
+  search_diffs(pattern, regex := false, ignore_case := false) -> (commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
 
 Examples:
   askgit schema commits
@@ -55,8 +55,12 @@ CREATE VIEW changes AS SELECT * FROM git_changes();
 CREATE VIEW files AS SELECT * FROM git_files();
 CREATE VIEW refs AS SELECT * FROM git_refs();
 CREATE VIEW tags AS SELECT * FROM git_tags();
-CREATE MACRO diff(base, head) AS TABLE
-  SELECT * FROM git_diff(coalesce(base::VARCHAR, ''), coalesce(head::VARCHAR, ''));
+CREATE MACRO diff(base, head, renames := false) AS TABLE
+  SELECT * FROM git_diff(
+    coalesce(base::VARCHAR, ''),
+    coalesce(head::VARCHAR, ''),
+    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
 CREATE MACRO blame(path, rev := NULL) AS TABLE
   SELECT * FROM git_blame(coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''));
 CREATE MACRO read_file(path, rev := NULL, max_bytes := 1048576) AS TABLE
@@ -97,6 +101,12 @@ struct Cli {
     /// A commit, branch, tag or two-dot range A..B
     #[arg(long, default_value = "HEAD")]
     rev: String,
+    /// Canonicalize author and committer identities using .mailmap
+    #[arg(long)]
+    mailmap: bool,
+    /// Detect file renames (-M) in changes, diff, and search_diffs
+    #[arg(long)]
+    renames: bool,
     /// Emit a JSON result with column metadata and full object IDs
     #[arg(long, conflicts_with_all = ["jsonl", "tsv", "csv", "expanded"])]
     json: bool,
@@ -124,6 +134,13 @@ struct Cli {
 }
 
 impl Cli {
+    fn resolve_history(&self) -> Result<History> {
+        let mut history = History::resolve(self.repo.clone(), &self.rev)?;
+        history.mailmap = self.mailmap;
+        history.renames = self.renames;
+        Ok(history)
+    }
+
     fn format(&self) -> Format {
         if self.json {
             Format::Json
@@ -286,7 +303,7 @@ fn parse_format(name: &str) -> Result<Format> {
 }
 
 fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
-    let history = History::resolve(cli.repo.clone(), &cli.rev)?;
+    let history = cli.resolve_history()?;
     let db = open_db(&history)?;
     let mut format = cli.format();
     let interactive = io::stdin().is_terminal();
@@ -413,14 +430,14 @@ fn run(cli: &Cli) -> Result<()> {
             [cmd] if cmd == "repl" => run_repl(cli, &mut out)?,
             _ => {
                 let sql = cli.load_sql()?;
-                let history = History::resolve(cli.repo.clone(), &cli.rev)?;
+                let history = cli.resolve_history()?;
                 let db = open_db(&history)?;
                 run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
             }
         }
     } else {
         let sql = cli.load_sql()?;
-        let history = History::resolve(cli.repo.clone(), &cli.rev)?;
+        let history = cli.resolve_history()?;
         let db = open_db(&history)?;
         run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
     }

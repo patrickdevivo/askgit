@@ -55,7 +55,20 @@ pub struct Commits {
     offset: i64,
 }
 
-fn projection(ids: Vec<u64>) -> Result<(Vec<Type>, String)> {
+fn format_for(id: usize, mailmap: bool) -> Result<&'static str> {
+    if mailmap {
+        match id {
+            3 => return Ok("%aN"),
+            4 => return Ok("%aE"),
+            6 => return Ok("%cN"),
+            7 => return Ok("%cE"),
+            _ => {}
+        }
+    }
+    FORMATS.get(id).copied().context("invalid projection")
+}
+
+fn projection(ids: Vec<u64>, mailmap: bool) -> Result<(Vec<Type>, String)> {
     let mut types = Vec::new();
     let mut formats = Vec::new();
     for id in ids {
@@ -63,8 +76,9 @@ fn projection(ids: Vec<u64>) -> Result<(Vec<Type>, String)> {
             types.push(Type::Bigint);
             formats.push("%m");
         } else {
-            types.push(COLUMNS.get(id as usize).context("invalid projection")?.ty);
-            formats.push(FORMATS[id as usize]);
+            let idx = id as usize;
+            types.push(COLUMNS.get(idx).context("invalid projection")?.ty);
+            formats.push(format_for(idx, mailmap)?);
         }
     }
     if formats.is_empty() {
@@ -86,10 +100,15 @@ impl Scan for Commits {
         Ok(())
     }
     fn open(history: &History, _: &(), ids: Vec<u64>) -> Result<Self> {
-        let (columns, format) = projection(ids)?;
+        let (columns, format) = projection(ids, history.mailmap)?;
+        let options: &[&str] = if history.mailmap {
+            &["--no-patch", "--use-mailmap"]
+        } else {
+            &["--no-patch"]
+        };
         Ok(Self {
             columns,
-            log: history.scan(&format, &["--no-patch"])?,
+            log: history.scan(&format, options)?,
             offset: 0,
         })
     }
@@ -235,9 +254,10 @@ mod tests {
     use super::*;
     #[test]
     fn only_request_fields_used_by_query() {
-        assert_eq!(projection(vec![4]).unwrap().1, "%ae");
-        assert_eq!(projection(vec![8, 0]).unwrap().1, "%ct%x00%H");
-        assert_eq!(projection(vec![]).unwrap().1, "%m");
-        assert!(projection(vec![50]).is_err());
+        assert_eq!(projection(vec![4], false).unwrap().1, "%ae");
+        assert_eq!(projection(vec![3, 4], true).unwrap().1, "%aN%x00%aE");
+        assert_eq!(projection(vec![8, 0], false).unwrap().1, "%ct%x00%H");
+        assert_eq!(projection(vec![], false).unwrap().1, "%m");
+        assert!(projection(vec![50], false).is_err());
     }
 }

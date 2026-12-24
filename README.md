@@ -12,9 +12,11 @@ Prebuilt binaries for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `arm64`):
 curl -fsSL https://raw.githubusercontent.com/patrickdevivo/askgit/main/install.sh | sh
 ```
 
-Or build from source with Cargo (requires Rust 1.88+ and a C++ toolchain):
+Or install via `cargo-binstall` / build from source with Cargo (requires Rust 1.88+ and a C++ toolchain):
 
 ```sh
+cargo binstall --git https://github.com/patrickdevivo/askgit askgit
+# or build from source:
 cargo install --git https://github.com/patrickdevivo/askgit --locked
 ```
 
@@ -36,7 +38,7 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 | `parents` | Ordered parent edges for walking merges and first-parent history |
 | `refs` | Local branches, remotes, and tags with resolved commit targets |
 | `tags` | Lightweight and annotated tags with tagger metadata and messages |
-| `diff(base, head)` | Net file changes and line counts between any two revisions, including merges |
+| `diff(base, head, [renames])` | Net file changes and line counts between any two revisions, including merges (opt-in rename detection) |
 | `blame(path, [rev])` | Line-by-line authorship for any tracked file at any revision |
 | `read_file(path, [rev])` | Contents and byte size of any tracked UTF-8 file at any revision |
 | `grep(pattern, [rev], [pathspec])` | Search tracked text files at any revision (regex or fixed string) |
@@ -174,6 +176,8 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 |---|---|
 | `-r, --repo PATH` | Local checkout, subdirectory, or bare repository (default `.`) |
 | `--rev REV` | Commit, branch, tag, or two-dot range `A..B` (default `HEAD`) |
+| `--mailmap` | Canonicalize author and committer identities using `.mailmap` |
+| `--renames` | Detect file renames (`-M`) in `changes`, `diff`, and `search_diffs` |
 | `-f, --file PATH` | Read SQL from a file, or `-` for stdin (positional `-` also reads stdin) |
 | `-x, --expanded` | One field per line in vertical record format (useful for wide `SELECT *` queries) |
 | `--timeout SECONDS` | Abort the query if it runs longer than `SECONDS` |

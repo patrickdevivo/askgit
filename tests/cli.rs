@@ -1523,3 +1523,99 @@ fn grep_and_search_diffs_cover_revs_flags_and_edge_cases() {
         ])
     );
 }
+
+#[test]
+fn opt_in_renames_and_mailmap_flags() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    fs::write(
+        r.join(".mailmap"),
+        "Ada Lovelace <ada@canonical.org> <ada@example.org>\n",
+    )
+    .unwrap();
+    fs::write(r.join("orig.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "init"]);
+
+    git(r, &["mv", "orig.txt", "moved.txt"]);
+    fs::write(r.join("moved.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "rename"]);
+
+    // Default identities are raw; --mailmap canonicalizes via .mailmap.
+    assert_eq!(
+        query(
+            r,
+            &["select distinct author_name, author_email from commits"]
+        )["rows"],
+        json!([{"author_name": "Ada", "author_email": "ada@example.org"}])
+    );
+    assert_eq!(
+        query(
+            r,
+            &[
+                "--mailmap",
+                "select distinct author_name, author_email from commits",
+            ],
+        )["rows"],
+        json!([{"author_name": "Ada Lovelace", "author_email": "ada@canonical.org"}])
+    );
+
+    // Default diff splits move into D + A; renames := true emits R with old_path and line counts.
+    let split = query(
+        r,
+        &["select status, path, old_path from diff('HEAD~1', 'HEAD') order by status"],
+    );
+    assert_eq!(
+        split["rows"],
+        json!([
+            {"status": "A", "path": "moved.txt", "old_path": null},
+            {"status": "D", "path": "orig.txt", "old_path": null}
+        ])
+    );
+
+    let renamed_sql = "select status, old_path, path, additions, deletions \
+                       from diff('HEAD~1', 'HEAD', renames := true)";
+    let renamed = query(r, &[renamed_sql]);
+    assert_eq!(
+        renamed["rows"],
+        json!([{
+            "status": "R",
+            "old_path": "orig.txt",
+            "path": "moved.txt",
+            "additions": 1,
+            "deletions": 0
+        }])
+    );
+
+    // Numstat-only projection with renames := true also parses rename paths cleanly.
+    let stats_only = query(
+        r,
+        &["select path, additions, deletions from diff('HEAD~1', 'HEAD', renames := true)"],
+    );
+    assert_eq!(
+        stats_only["rows"],
+        json!([{"path": "moved.txt", "additions": 1, "deletions": 0}])
+    );
+
+    // --renames flag enables rename detection for changes as well.
+    let changes_renamed = query(
+        r,
+        &[
+            "--renames",
+            "select status, old_path, path, additions, deletions from changes where status = 'R'",
+        ],
+    );
+    assert_eq!(
+        changes_renamed["rows"],
+        json!([{
+            "status": "R",
+            "old_path": "orig.txt",
+            "path": "moved.txt",
+            "additions": 1,
+            "deletions": 0
+        }])
+    );
+}
