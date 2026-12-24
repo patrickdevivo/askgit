@@ -936,7 +936,7 @@ fn cli_file_stdin_and_compact_formats() {
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
     assert_eq!(schema["tables"].as_array().unwrap().len(), 6);
-    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 3);
+    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 5);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
     assert!(run(r, &["--csv", "schema"]).status.success());
