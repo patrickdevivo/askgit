@@ -1752,7 +1752,7 @@ fn diff_hunks_tracks_line_numbers_filters_and_edge_cases() {
     // Filter to edit.txt from a subdirectory to verify repo-root path resolution and exact line numbers.
     let edit_sql = "select path, old_line_no, new_line_no, kind, line \
                     from diff_hunks('HEAD~1', 'HEAD', path := 'edit.txt') \
-                    order by coalesce(old_line_no, new_line_no), kind";
+                    order by coalesce(old_line_no, new_line_no), kind desc";
     let edit_rows = query(&r.join("sub"), &[edit_sql]);
     assert_eq!(
         edit_rows["rows"],
