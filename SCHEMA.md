@@ -1,6 +1,6 @@
 # Schema
 
-Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs` and `tags` describe the local repository at scan time. `diff`, `blame` and `read_file` are parameterized table functions.
+Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs`, `tags` and `status` describe the local repository at scan time. `diff`, `diff_hunks`, `blame`, `read_file`, `grep` and `search_diffs` are parameterized table functions.
 
 ## commits
 
@@ -123,6 +123,19 @@ Net path changes between two resolved trees (`base` to `head`), including change
 | additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
 | old_path | VARCHAR | Previous path when `renames := true` (or `--renames`) detects a rename, NULL otherwise |
 
+### diff_hunks(base, head, path := NULL, renames := false)
+
+Added and deleted lines between two resolved trees (`base` to `head`), optionally filtered to a repository-relative `path` (pathspec). Skips binary files and context lines (`-U0`). When `renames := true` (or `--renames`), renamed files emit only their changed lines under the destination path instead of full deletion and addition.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path |
+| old_line_no | INTEGER | 1-based line number in `base`, NULL for added lines |
+| new_line_no | INTEGER | 1-based line number in `head`, NULL for deleted lines |
+| kind | VARCHAR | `'+'` for added line, `'-'` for deleted line |
+| hunk_header | VARCHAR | Unified diff hunk header (`@@ -a,b +c,d @@`) |
+| line | VARCHAR | Changed line text without leading `+/-` or trailing LF |
+
 ### blame(path, rev := NULL)
 
 One row per line of `path` at `rev` (defaulting to the pinned tip of `--rev`). Returns zero rows for an empty file or unborn HEAD when `rev` is omitted. Fails if `path` does not exist or is not a file. In a shallow clone, Git attributes older lines to boundary commits.
@@ -182,4 +195,4 @@ Prefer scalar result columns. Results are never silently truncated. Bound large 
 
 ## Potential future additions
 
-Potential additions include hunk/patch line views, byte budgets, and streaming result delivery. A file listing should never implicitly read blob contents.
+Potential additions include byte budgets and truly streaming result delivery. A file listing should never implicitly read blob contents.

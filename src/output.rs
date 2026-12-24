@@ -1,5 +1,5 @@
 use crate::{
-    changes::{Changes, Diff, SearchDiffs},
+    changes::{Changes, Diff, DiffHunks, SearchDiffs},
     commits::{Commits, Parents},
     git::History,
     inspect::{Blame, Grep, ReadFile},
@@ -55,6 +55,7 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
     ];
     let all_functions = [
         Diff::SCHEMA,
+        DiffHunks::SCHEMA,
         Blame::SCHEMA,
         ReadFile::SCHEMA,
         Grep::SCHEMA,

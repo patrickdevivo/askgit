@@ -683,6 +683,261 @@ impl Scan for SearchDiffs {
     }
 }
 
+fn parse_diff_path(raw: &str, prefix: &str) -> Result<Option<String>> {
+    if raw == "/dev/null" {
+        return Ok(None);
+    }
+    // Unified diffs append a trailing tab on unquoted paths containing spaces.
+    let cleaned = if raw.starts_with('"') {
+        raw
+    } else {
+        raw.strip_suffix('\t').unwrap_or(raw)
+    };
+    let unquoted = crate::inspect::unquote_git_path(cleaned)?;
+    let stripped = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
+    Ok(Some(stripped.to_owned()))
+}
+
+fn parse_hunk_range(token: &str) -> Result<(i32, usize)> {
+    match token.split_once(',') {
+        Some((start, count)) => Ok((start.parse()?, count.parse()?)),
+        None => Ok((token.parse()?, 1)),
+    }
+}
+
+fn parse_hunk_header(line: &str) -> Result<(i32, usize, i32, usize)> {
+    let rest = line.strip_prefix("@@ ").context("invalid hunk header")?;
+    let (ranges, _) = rest.split_once(" @@").context("missing closing @@")?;
+    let mut parts = ranges.split_ascii_whitespace();
+    let old_tok = parts
+        .next()
+        .and_then(|s| s.strip_prefix('-'))
+        .context("missing old hunk range")?;
+    let new_tok = parts
+        .next()
+        .and_then(|s| s.strip_prefix('+'))
+        .context("missing new hunk range")?;
+    let (os, oc) = parse_hunk_range(old_tok)?;
+    let (ns, nc) = parse_hunk_range(new_tok)?;
+    Ok((os, oc, ns, nc))
+}
+
+pub struct DiffHunksArgs {
+    base: String,
+    head: String,
+    path: Option<String>,
+    renames: bool,
+}
+
+pub struct DiffHunks {
+    ids: Vec<u64>,
+    stream: GitStream,
+    old_path: Option<String>,
+    cur_path: String,
+    hunk_header: String,
+    old_line: i32,
+    new_line: i32,
+    old_rem: usize,
+    new_rem: usize,
+    offset: i64,
+}
+
+impl Scan for DiffHunks {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "diff_hunks",
+        signature: Some("diff_hunks(base, head, path := NULL, renames := false)"),
+        key: &["path", "old_line_no", "new_line_no"],
+        scope: "Added and deleted lines between two resolved trees (base to head), optionally filtered by pathspec. Skips binary files.",
+        columns: &[
+            Column {
+                name: "path",
+                ty: Type::Text,
+                nullable: false,
+                description: "Exact repository-relative path",
+            },
+            Column {
+                name: "old_line_no",
+                ty: Type::Integer,
+                nullable: true,
+                description: "1-based line number in base, NULL for added lines",
+            },
+            Column {
+                name: "new_line_no",
+                ty: Type::Integer,
+                nullable: true,
+                description: "1-based line number in head, NULL for deleted lines",
+            },
+            Column {
+                name: "kind",
+                ty: Type::Text,
+                nullable: false,
+                description: "'+' for added line, '-' for deleted line",
+            },
+            Column {
+                name: "hunk_header",
+                ty: Type::Text,
+                nullable: false,
+                description: "Unified diff hunk header (@@ -a,b +c,d @@)",
+            },
+            Column {
+                name: "line",
+                ty: Type::Text,
+                nullable: false,
+                description: "Changed line text without leading +/- or trailing LF",
+            },
+        ],
+    };
+    type Args = DiffHunksArgs;
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
+        ])
+    }
+
+    fn bind(info: &BindInfo, history: &History) -> Result<Self::Args> {
+        let base = history.resolve_tree(&info.get_parameter(0).to_string())?;
+        let head = history.resolve_tree(&info.get_parameter(1).to_string())?;
+        let raw_path = info.get_parameter(2).to_string();
+        ensure!(!raw_path.contains('\0'), "pathspec contains a NUL byte");
+        let path = (!raw_path.is_empty()).then_some(raw_path);
+        let renames = info.get_parameter(3).to_int64() != 0;
+        Ok(DiffHunksArgs {
+            base,
+            head,
+            path,
+            renames,
+        })
+    }
+
+    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            ensure!(id == u64::MAX || id < 6, "invalid diff_hunks projection");
+        }
+        let root = history.work_root()?;
+        let mut cmd = git(&root);
+        cmd.args([
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "-r",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        if args.renames || history.renames {
+            cmd.arg("-M");
+        } else {
+            cmd.arg("--no-renames");
+        }
+        cmd.args([args.base.as_str(), args.head.as_str(), "--"]);
+        if let Some(p) = &args.path {
+            cmd.arg(p);
+        }
+        Ok(Self {
+            ids,
+            stream: GitStream::start(&mut cmd, "diff-tree", b'\n')?,
+            old_path: None,
+            cur_path: String::new(),
+            hunk_header: String::new(),
+            old_line: 0,
+            new_line: 0,
+            old_rem: 0,
+            new_rem: 0,
+            offset: 0,
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        for row in 0..limit {
+            loop {
+                let Some(entry) = self.stream.next_field()? else {
+                    return Ok(row);
+                };
+                if self.old_rem > 0 || self.new_rem > 0 {
+                    if entry.starts_with('\\') {
+                        continue;
+                    }
+                    if let Some(text) = entry.strip_prefix('-')
+                        && self.old_rem > 0
+                    {
+                        let old_no = self.old_line;
+                        self.old_line += 1;
+                        self.old_rem -= 1;
+                        for (&id, v) in self.ids.iter().zip(&mut *vectors) {
+                            match id {
+                                0 => v.insert(row, self.cur_path.as_str()),
+                                1 => v.as_mut_slice::<i32>()[row] = old_no,
+                                2 => v.set_null(row),
+                                3 => v.insert(row, "-"),
+                                4 => v.insert(row, self.hunk_header.as_str()),
+                                5 => v.insert(row, text),
+                                u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                                _ => anyhow::bail!("invalid diff_hunks projection"),
+                            }
+                        }
+                        self.offset += 1;
+                        break;
+                    }
+                    if let Some(text) = entry.strip_prefix('+')
+                        && self.new_rem > 0
+                    {
+                        let new_no = self.new_line;
+                        self.new_line += 1;
+                        self.new_rem -= 1;
+                        for (&id, v) in self.ids.iter().zip(&mut *vectors) {
+                            match id {
+                                0 => v.insert(row, self.cur_path.as_str()),
+                                1 => v.set_null(row),
+                                2 => v.as_mut_slice::<i32>()[row] = new_no,
+                                3 => v.insert(row, "+"),
+                                4 => v.insert(row, self.hunk_header.as_str()),
+                                5 => v.insert(row, text),
+                                u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                                _ => anyhow::bail!("invalid diff_hunks projection"),
+                            }
+                        }
+                        self.offset += 1;
+                        break;
+                    }
+                    if entry.starts_with(' ') && self.old_rem > 0 && self.new_rem > 0 {
+                        self.old_line += 1;
+                        self.new_line += 1;
+                        self.old_rem -= 1;
+                        self.new_rem -= 1;
+                        continue;
+                    }
+                }
+                if entry.starts_with("diff --git ") {
+                    self.old_path = None;
+                    self.cur_path.clear();
+                } else if let Some(raw) = entry.strip_prefix("--- ") {
+                    self.old_path = parse_diff_path(raw, "a/")?;
+                } else if let Some(raw) = entry.strip_prefix("+++ ") {
+                    let new_p = parse_diff_path(raw, "b/")?;
+                    self.cur_path = new_p.or_else(|| self.old_path.clone()).unwrap_or_default();
+                } else if entry.starts_with("@@ -") {
+                    let (os, oc, ns, nc) = parse_hunk_header(entry)?;
+                    self.old_line = os;
+                    self.old_rem = oc;
+                    self.new_line = ns;
+                    self.new_rem = nc;
+                    entry.clone_into(&mut self.hunk_header);
+                }
+            }
+        }
+        Ok(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -700,5 +955,18 @@ mod tests {
         assert!(!flags(&[Additions], false).contains(&"--raw"));
         assert!(flags(&[Deletions, NewMode], false).contains(&"--numstat"));
         assert!(flags(&[Deletions, NewMode], false).contains(&"--raw"));
+    }
+
+    #[test]
+    fn parses_diff_hunk_headers_and_paths() {
+        let h = parse_hunk_header("@@ -10,3 +12,4 @@ fn demo()").unwrap();
+        assert_eq!(h, (10, 3, 12, 4));
+        assert_eq!(parse_hunk_header("@@ -0,0 +1 @@").unwrap(), (0, 0, 1, 1));
+        assert_eq!(parse_hunk_header("@@ -5 +0,0 @@").unwrap(), (5, 1, 0, 0));
+        assert_eq!(parse_diff_path("/dev/null", "a/").unwrap(), None);
+        let spaced = parse_diff_path("a/has space.txt\t", "a/").unwrap();
+        assert_eq!(spaced, Some("has space.txt".into()));
+        let tabbed = parse_diff_path("\"b/has\\ttab.txt\"", "b/").unwrap();
+        assert_eq!(tabbed, Some("has\ttab.txt".into()));
     }
 }

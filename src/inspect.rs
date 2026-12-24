@@ -29,7 +29,7 @@ fn resolve_optional_rev(rev: &str, history: &History) -> Result<Option<String>> 
     }
 }
 
-fn unquote_git_path(raw: &str) -> Result<String> {
+pub(crate) fn unquote_git_path(raw: &str) -> Result<String> {
     let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return Ok(raw.to_owned());
     };

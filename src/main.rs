@@ -37,6 +37,7 @@ Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
 
 Table functions:
   diff(base, head, renames := false) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
+  diff_hunks(base, head, path := NULL, renames := false) -> (path, old_line_no, new_line_no, kind, hunk_header, line)
   blame(path, rev := NULL) -> (line_no, commit_hash, original_line_no, original_path, line)
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
   grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) -> (path, line_no, line)
@@ -61,6 +62,13 @@ CREATE MACRO diff(base, head, renames := false) AS TABLE
   SELECT * FROM git_diff(
     coalesce(base::VARCHAR, ''),
     coalesce(head::VARCHAR, ''),
+    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
+CREATE MACRO diff_hunks(base, head, path := NULL, renames := false) AS TABLE
+  SELECT * FROM git_diff_hunks(
+    coalesce(base::VARCHAR, ''),
+    coalesce(head::VARCHAR, ''),
+    coalesce(path::VARCHAR, ''),
     CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
   );
 CREATE MACRO blame(path, rev := NULL) AS TABLE
@@ -266,6 +274,7 @@ fn open_db(history: &History) -> Result<Connection> {
     table::register::<snapshot::Tags>(&db, history)?;
     table::register::<snapshot::Status>(&db, history)?;
     table::register::<changes::Diff>(&db, history)?;
+    table::register::<changes::DiffHunks>(&db, history)?;
     table::register::<changes::SearchDiffs>(&db, history)?;
     table::register::<inspect::Blame>(&db, history)?;
     table::register::<inspect::ReadFile>(&db, history)?;
