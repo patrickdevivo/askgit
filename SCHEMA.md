@@ -153,10 +153,11 @@ Non-merge commit path changes in `--rev` whose diff matches `pattern` (`git log 
 | commit_hash | VARCHAR | Full child commit ID |
 | parent_hash | VARCHAR | Full parent commit ID, NULL at a root |
 | path | VARCHAR | Exact repository-relative UTF-8 path |
-| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change |
+| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change, `R` rename (when `--renames` is set) |
 | old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
 | old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
 | additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+| old_path | VARCHAR | Previous path when `--renames` detects a rename, NULL otherwise |
 
 ## Machine output
 
@@ -169,4 +170,4 @@ Prefer scalar result columns. Results are never silently truncated. Bound large 
 
 ## Potential future additions
 
-Potential additions include opt-in rename following, mailmap identities and patch search. A file listing should never implicitly read blob contents.
+Potential additions include hunk/patch line views, byte budgets, and streaming result delivery. A file listing should never implicitly read blob contents.
