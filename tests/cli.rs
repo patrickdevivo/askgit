@@ -935,7 +935,7 @@ fn cli_file_stdin_and_compact_formats() {
 
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
-    assert_eq!(schema["tables"].as_array().unwrap().len(), 6);
+    assert_eq!(schema["tables"].as_array().unwrap().len(), 7);
     assert_eq!(schema["table_functions"].as_array().unwrap().len(), 5);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
@@ -1639,4 +1639,79 @@ fn opt_in_renames_and_mailmap_flags() {
             "deletions": 0
         }])
     );
+}
+
+#[test]
+fn status_view_and_all_refs_flag() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join("keep.txt"), "base\n").unwrap();
+    fs::write(r.join("orig.txt"), "move me\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "main1"]);
+
+    // Create an unmerged side branch to verify --all.
+    git(r, &["checkout", "-q", "-b", "side"]);
+    fs::write(r.join("side.txt"), "side\n").unwrap();
+    git(r, &["add", "side.txt"]);
+    git(r, &["commit", "-m", "side1"]);
+    git(r, &["checkout", "-q", "main"]);
+
+    assert_eq!(
+        query(r, &["select count(*) as n from commits"])["rows"][0]["n"],
+        1
+    );
+    assert_eq!(
+        query(r, &["--all", "select count(*) as n from commits"])["rows"][0]["n"],
+        2
+    );
+    assert!(
+        !run(r, &["--all", "--rev", "HEAD", "select 1"])
+            .status
+            .success()
+    );
+
+    // Dirty the working tree and index in several ways.
+    fs::write(r.join("keep.txt"), "changed\n").unwrap();
+    git(r, &["mv", "orig.txt", "renamed.txt"]);
+    fs::write(r.join("staged.txt"), "new\n").unwrap();
+    git(r, &["add", "staged.txt"]);
+    fs::write(r.join("sub/untracked.txt"), "hi\n").unwrap();
+
+    let status_sql = "select path, index_status, worktree_status, staged, old_path \
+                      from status order by path";
+    let st = query(r, &[status_sql]);
+    assert_eq!(
+        st["rows"],
+        json!([
+            {"path": "keep.txt", "index_status": null, "worktree_status": "M", "staged": false, "old_path": null},
+            {"path": "renamed.txt", "index_status": "R", "worktree_status": null, "staged": true, "old_path": "orig.txt"},
+            {"path": "staged.txt", "index_status": "A", "worktree_status": null, "staged": true, "old_path": null},
+            {"path": "sub/untracked.txt", "index_status": null, "worktree_status": "?", "staged": false, "old_path": null}
+        ])
+    );
+
+    // Running from a subdirectory still emits repo-root-relative paths.
+    let sub_st = query(
+        &r.join("sub"),
+        &["select path from status where staged order by path"],
+    );
+    assert_eq!(
+        sub_st["rows"],
+        json!([{"path": "renamed.txt"}, {"path": "staged.txt"}])
+    );
+
+    // Bare repositories reject status clearly.
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        r,
+        &["clone", "--bare", "-q", ".", bare.path().to_str().unwrap()],
+    );
+    let bare_err = run(bare.path(), &["--json", "select * from status"]);
+    assert!(!bare_err.status.success());
+    let err: Value = serde_json::from_slice(&bare_err.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("working tree"));
 }

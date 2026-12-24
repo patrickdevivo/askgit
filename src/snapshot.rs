@@ -407,6 +407,146 @@ impl Scan for Tags {
     }
 }
 
+fn status_code(b: u8) -> Result<Option<&'static str>> {
+    Ok(match b {
+        b' ' => None,
+        b'M' => Some("M"),
+        b'A' => Some("A"),
+        b'D' => Some("D"),
+        b'R' => Some("R"),
+        b'C' => Some("C"),
+        b'T' => Some("T"),
+        b'U' => Some("U"),
+        b'?' => Some("?"),
+        _ => anyhow::bail!("unexpected git status code: {:?}", b as char),
+    })
+}
+
+pub struct Status {
+    ids: Vec<u64>,
+    stream: GitStream,
+    offset: i64,
+}
+
+impl Scan for Status {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "status",
+        signature: None,
+        key: &["path"],
+        scope: "Working tree and staged index changes relative to HEAD (excluding ignored files). Requires a working tree.",
+        columns: &[
+            text("path", "Exact repository-relative path", false),
+            text(
+                "index_status",
+                "Staged index status (A, M, D, R, C, T, U), NULL if unstaged or untracked",
+                true,
+            ),
+            text(
+                "worktree_status",
+                "Unstaged working tree status (M, D, T, U, ? for untracked), NULL if clean",
+                true,
+            ),
+            Column {
+                name: "staged",
+                ty: Type::Boolean,
+                nullable: false,
+                description: "True when the path has staged changes in the index",
+            },
+            text(
+                "old_path",
+                "Original path for staged renames or copies, NULL otherwise",
+                true,
+            ),
+        ],
+    };
+    type Args = ();
+
+    fn bind(_: &BindInfo, _: &History) -> Result<()> {
+        Ok(())
+    }
+
+    fn open(history: &History, _: &(), ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            ensure!(id == u64::MAX || id < 5, "invalid status projection");
+        }
+        ensure!(
+            !history.is_bare()?,
+            "status requires a working tree (bare repository has no working tree)"
+        );
+        let root = history.work_root()?;
+        let mut cmd = git(&root);
+        cmd.args([
+            "-c",
+            "core.quotePath=false",
+            "-c",
+            "status.relativePaths=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignored=no",
+        ]);
+        Ok(Self {
+            ids,
+            stream: GitStream::start(&mut cmd, "status", 0)?,
+            offset: 0,
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        for row in 0..limit {
+            let Some(entry) = self.stream.next_field()? else {
+                return Ok(row);
+            };
+            let bytes = entry.as_bytes();
+            ensure!(
+                bytes.len() >= 4 && bytes[2] == b' ',
+                "invalid git status record"
+            );
+            let x = bytes[0];
+            let y = bytes[1];
+            let path = entry[3..].to_owned();
+            let old_path = if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+                Some(
+                    self.stream
+                        .next_field()?
+                        .context("missing status original path")?
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+            let untracked = x == b'?' && y == b'?';
+            let index_status = if untracked { None } else { status_code(x)? };
+            let worktree_status = status_code(y)?;
+            let staged = index_status.is_some();
+
+            for (&id, v) in self.ids.iter().zip(&mut *vectors) {
+                match id {
+                    0 => v.insert(row, path.as_str()),
+                    1 => match index_status {
+                        Some(s) => v.insert(row, s),
+                        None => v.set_null(row),
+                    },
+                    2 => match worktree_status {
+                        Some(s) => v.insert(row, s),
+                        None => v.set_null(row),
+                    },
+                    3 => v.as_mut_slice::<bool>()[row] = staged,
+                    4 => match old_path.as_deref() {
+                        Some(s) => v.insert(row, s),
+                        None => v.set_null(row),
+                    },
+                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    _ => anyhow::bail!("invalid status projection"),
+                }
+            }
+            self.offset += 1;
+        }
+        Ok(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

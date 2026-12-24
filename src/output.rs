@@ -3,7 +3,7 @@ use crate::{
     commits::{Commits, Parents},
     git::History,
     inspect::{Blame, Grep, ReadFile},
-    snapshot::{Files, Refs, Tags},
+    snapshot::{Files, Refs, Status, Tags},
     table::{Scan, Schema},
 };
 use anyhow::{Context, Result, bail};
@@ -51,6 +51,7 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
         Refs::SCHEMA,
         Parents::SCHEMA,
         Tags::SCHEMA,
+        Status::SCHEMA,
     ];
     let all_functions = [
         Diff::SCHEMA,

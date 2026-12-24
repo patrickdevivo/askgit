@@ -44,6 +44,7 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 | `parents` | Ordered parent edges for walking merges and first-parent history |
 | `refs` | Local branches, remotes, and tags with resolved commit targets |
 | `tags` | Lightweight and annotated tags with tagger metadata and messages |
+| `status` | Working tree and staged index changes relative to `HEAD` (excluding ignored files) |
 | `diff(base, head, [renames])` | Net file changes and line counts between any two revisions, including merges (opt-in rename detection) |
 | `blame(path, [rev])` | Line-by-line authorship for any tracked file at any revision |
 | `read_file(path, [rev])` | Contents and byte size of any tracked UTF-8 file at any revision |
@@ -182,6 +183,7 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 |---|---|
 | `-r, --repo PATH` | Local checkout, subdirectory, or bare repository (default `.`) |
 | `--rev REV` | Commit, branch, tag, or two-dot range `A..B` (default `HEAD`) |
+| `--all` | Walk commits across all local branches and tags |
 | `--mailmap` | Canonicalize author and committer identities using `.mailmap` |
 | `--renames` | Detect file renames (`-M`) in `changes`, `diff`, and `search_diffs` |
 | `-f, --file PATH` | Read SQL from a file, or `-` for stdin (positional `-` also reads stdin) |

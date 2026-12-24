@@ -138,6 +138,7 @@ impl Scan for Commits {
                             .context("timestamp overflow")?
                     }
                     Type::Bigint => vector.as_mut_slice::<i64>()[row] = self.offset,
+                    Type::Boolean => unreachable!(),
                 }
             }
             self.offset += 1;

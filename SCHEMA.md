@@ -94,6 +94,18 @@ One row per local `refs/tags/*` entry at scan time, independent of `--rev`. Cove
 | tagged_at | TIMESTAMP | Tagger instant expressed in UTC, NULL otherwise |
 | message | VARCHAR | Full annotation message for annotated tags, NULL otherwise |
 
+## status
+
+One row per path with staged or unstaged changes (or untracked files) in the working tree relative to `HEAD`, excluding ignored files. Requires a working tree (rejected on bare repositories). Paths are relative to the repository root even when run from a subdirectory.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path (key) |
+| index_status | VARCHAR | Staged index status (`A`, `M`, `D`, `R`, `C`, `T`, `U`), NULL if unstaged or untracked |
+| worktree_status | VARCHAR | Unstaged working tree status (`M`, `D`, `T`, `U`, `?` for untracked), NULL if clean |
+| staged | BOOLEAN | `true` when `index_status` is non-NULL |
+| old_path | VARCHAR | Original path for staged renames or copies, NULL otherwise |
+
 ## Table functions
 
 `askgit schema --json` lists parameterized Git primitives under `table_functions`.
