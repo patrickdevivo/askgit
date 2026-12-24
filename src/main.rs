@@ -6,20 +6,27 @@ mod output;
 mod snapshot;
 mod table;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use duckdb::{Config, Connection};
 use git::History;
 use output::Format;
 use std::{
     fs,
-    io::{self, BufWriter, Read, Write},
+    io::{self, BufRead, BufWriter, IsTerminal, Read, Write},
     path::PathBuf,
     process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
 };
 
 const AFTER_HELP: &str = "\
-Tables (run `askgit schema --json` for full types and descriptions):
+Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
   commits(commit_hash, tree_hash, parent_count, author_name, author_email, authored_at, committer_name, committer_email, committed_at, subject, message)
   parents(commit_hash, parent_number, parent_hash)
   changes(commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
@@ -33,10 +40,11 @@ Table functions:
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
 
 Examples:
-  askgit schema --json
+  askgit schema commits
   askgit 'SELECT count(*) FROM commits'
   askgit --tsv -f examples/hot_files.sql
-  askgit --rev main..HEAD --jsonl 'SELECT commit_hash, subject FROM commits LIMIT 10'";
+  askgit --rev main..HEAD --jsonl 'SELECT commit_hash, subject FROM commits LIMIT 10'
+  askgit repl";
 
 const SETUP_SQL: &str = "\
 CREATE VIEW commits AS SELECT * FROM git_commits();
@@ -54,6 +62,15 @@ CREATE MACRO read_file(path, rev := NULL, max_bytes := 1048576) AS TABLE
 SET temp_directory='';
 SET enable_external_access=false;
 SET lock_configuration=true;";
+
+const REPL_HELP: &str = "\
+Commands:
+  .schema [name]        Show all tables/functions or one by name
+  .expanded | .x        Toggle vertical record format
+  .format <fmt>         Set output format: table, expanded, json, jsonl, tsv, csv
+  .help                 Show this help
+  .quit | .exit         Exit the REPL
+End SQL statements with ';'.";
 
 #[derive(Parser)]
 #[command(version, about, after_help = AFTER_HELP)]
@@ -79,12 +96,15 @@ struct Cli {
     /// Emit one field per line in vertical record format
     #[arg(short = 'x', long, conflicts_with_all = ["json", "jsonl", "tsv", "csv"])]
     expanded: bool,
+    /// Abort the query if it runs longer than this many seconds
+    #[arg(long, value_name = "SECONDS")]
+    timeout: Option<f64>,
     /// Read the SQL query from a file, or "-" for stdin
-    #[arg(short = 'f', long, value_name = "PATH", conflicts_with = "query")]
+    #[arg(short = 'f', long, value_name = "PATH", conflicts_with = "args")]
     file: Option<PathBuf>,
-    /// A single DuckDB SELECT query, "-" for stdin, "schema", or "version"
-    #[arg(value_name = "SQL", required_unless_present = "file")]
-    query: Option<String>,
+    /// SQL query, "-" for stdin, "schema [name]", "version", or "repl"
+    #[arg(value_name = "SQL", num_args = 0..=2)]
+    args: Vec<String>,
 }
 
 impl Cli {
@@ -116,7 +136,16 @@ impl Cli {
             return fs::read_to_string(path)
                 .with_context(|| format!("reading SQL from {}", path.display()));
         }
-        let query = self.query.as_deref().context("missing SQL query")?;
+        ensure!(
+            self.args.len() <= 1,
+            "unexpected extra argument: {:?}",
+            self.args[1]
+        );
+        let query = self
+            .args
+            .first()
+            .map(String::as_str)
+            .context("missing SQL query")?;
         if query == "-" {
             let mut sql = String::new();
             io::stdin()
@@ -128,34 +157,254 @@ impl Cli {
     }
 }
 
+struct QueryTimeout {
+    tx: Option<mpsc::Sender<()>>,
+    handle: Option<thread::JoinHandle<()>>,
+    timed_out: Arc<AtomicBool>,
+    secs: f64,
+}
+
+impl QueryTimeout {
+    fn start(db: &Connection, timeout: Option<f64>) -> Result<Option<Self>> {
+        let Some(secs) = timeout else {
+            return Ok(None);
+        };
+        ensure!(
+            secs.is_finite() && secs > 0.0,
+            "--timeout must be a positive number of seconds"
+        );
+        let interrupt = db.interrupt_handle();
+        let (tx, rx) = mpsc::channel();
+        let timed_out = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&timed_out);
+        let duration = Duration::from_secs_f64(secs);
+        let handle = thread::spawn(move || {
+            if matches!(
+                rx.recv_timeout(duration),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                flag.store(true, Ordering::SeqCst);
+                interrupt.interrupt();
+            }
+        });
+        Ok(Some(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+            timed_out,
+            secs,
+        }))
+    }
+
+    fn wrap_error(&self, err: duckdb::Error) -> anyhow::Error {
+        if self.timed_out.load(Ordering::SeqCst) {
+            anyhow::anyhow!("query timed out after {}s", self.secs)
+        } else {
+            err.into()
+        }
+    }
+}
+
+impl Drop for QueryTimeout {
+    fn drop(&mut self) {
+        drop(self.tx.take());
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn open_db(history: &History) -> Result<Connection> {
+    let config = Config::default().enable_autoload_extension(false)?;
+    let db = Connection::open_in_memory_with_flags(config).context("opening in-memory DuckDB")?;
+    table::register::<commits::Commits>(&db, history)?;
+    table::register::<commits::Parents>(&db, history)?;
+    table::register::<changes::Changes>(&db, history)?;
+    table::register::<snapshot::Files>(&db, history)?;
+    table::register::<snapshot::Refs>(&db, history)?;
+    table::register::<snapshot::Tags>(&db, history)?;
+    table::register::<changes::Diff>(&db, history)?;
+    table::register::<inspect::Blame>(&db, history)?;
+    table::register::<inspect::ReadFile>(&db, history)?;
+    db.execute_batch(SETUP_SQL)?;
+    Ok(db)
+}
+
+fn run_query(
+    db: &Connection,
+    history: &History,
+    sql: &str,
+    format: Format,
+    timeout: Option<f64>,
+    out: &mut impl Write,
+) -> Result<()> {
+    ensure!(!sql.contains('\0'), "SQL contains a NUL byte");
+    let timer = QueryTimeout::start(db, timeout)?;
+    // query() parses a single SELECT. Never execute a SQL preamble supplied by the caller.
+    let mut stmt = db.prepare("SELECT * FROM query(?)")?;
+    let result = match stmt.query_arrow([sql]) {
+        Ok(res) => res,
+        Err(err) => {
+            if let Some(t) = &timer {
+                return Err(t.wrap_error(err));
+            }
+            return Err(err.into());
+        }
+    };
+    drop(timer);
+    output::render(out, result, history, format)?;
+    Ok(())
+}
+
+fn parse_format(name: &str) -> Result<Format> {
+    match name {
+        "table" => Ok(Format::Table),
+        "expanded" | "x" => Ok(Format::Expanded),
+        "json" => Ok(Format::Json),
+        "jsonl" => Ok(Format::Jsonl),
+        "tsv" => Ok(Format::Tsv),
+        "csv" => Ok(Format::Csv),
+        _ => bail!("unknown format {name:?} (expected table, expanded, json, jsonl, tsv, csv)"),
+    }
+}
+
+fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
+    let history = History::resolve(cli.repo.clone(), &cli.rev)?;
+    let db = open_db(&history)?;
+    let mut format = cli.format();
+    let interactive = io::stdin().is_terminal();
+    if interactive {
+        let rev_label = history.revision.as_deref().map_or("unborn HEAD", |r| {
+            if r.len() > 12 && !r.contains("..") {
+                &r[..12]
+            } else {
+                r
+            }
+        });
+        writeln!(
+            out,
+            "askgit {} ({rev_label}): type SQL ending with ';', or .help / .quit",
+            env!("CARGO_PKG_VERSION")
+        )?;
+        out.flush()?;
+    }
+
+    let stdin = io::stdin();
+    let mut reader = stdin.lock();
+    let mut buf = String::new();
+    let mut line = String::new();
+    loop {
+        if interactive {
+            if buf.is_empty() {
+                write!(out, "askgit> ")?;
+            } else {
+                write!(out, "     -> ")?;
+            }
+            out.flush()?;
+        }
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            if !buf.trim().is_empty() {
+                if let Err(err) = run_query(&db, &history, &buf, format, cli.timeout, out) {
+                    eprintln!("askgit: {}", format_error(&err));
+                }
+                out.flush()?;
+            }
+            if interactive {
+                writeln!(out)?;
+            }
+            break;
+        }
+
+        let trimmed = line.trim();
+        if buf.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(cmd) = trimmed.strip_prefix('.') {
+                let mut parts = cmd.split_whitespace();
+                match parts.next().unwrap_or("") {
+                    "quit" | "exit" | "q" => break,
+                    "help" | "h" => writeln!(out, "{REPL_HELP}")?,
+                    "schema" => {
+                        let filter = parts.next();
+                        if let Err(err) = output::schema(out, format, filter) {
+                            eprintln!("askgit: {}", format_error(&err));
+                        }
+                    }
+                    "expanded" | "x" => {
+                        format = if format == Format::Expanded {
+                            Format::Table
+                        } else {
+                            Format::Expanded
+                        };
+                        let label = if format == Format::Expanded {
+                            "on"
+                        } else {
+                            "off"
+                        };
+                        writeln!(out, "Expanded display is {label}.")?;
+                    }
+                    "format" => match parts.next() {
+                        Some(name) => match parse_format(name) {
+                            Ok(f) => {
+                                format = f;
+                                writeln!(out, "Output format set to {name}.")?;
+                            }
+                            Err(err) => eprintln!("askgit: {}", format_error(&err)),
+                        },
+                        None => {
+                            eprintln!("askgit: usage: .format <table|expanded|json|jsonl|tsv|csv>")
+                        }
+                    },
+                    other => eprintln!("askgit: unknown command .{other} (try .help)"),
+                }
+                out.flush()?;
+                continue;
+            }
+        }
+
+        buf.push_str(&line);
+        if trimmed.ends_with(';') {
+            if let Err(err) = run_query(&db, &history, &buf, format, cli.timeout, out) {
+                eprintln!("askgit: {}", format_error(&err));
+            }
+            out.flush()?;
+            buf.clear();
+        }
+    }
+    Ok(())
+}
+
 fn run(cli: &Cli) -> Result<()> {
     let format = cli.format();
     let mut out = BufWriter::new(io::stdout().lock());
-    if cli.file.is_none() && cli.query.as_deref() == Some("schema") {
-        output::schema(&mut out, format)?;
-    } else if cli.file.is_none() && cli.query.as_deref() == Some("version") {
-        output::version(&mut out, format)?;
+    if cli.file.is_none() {
+        match cli.args.as_slice() {
+            [] => {
+                if io::stdin().is_terminal() {
+                    run_repl(cli, &mut out)?;
+                } else {
+                    bail!(
+                        "missing SQL query (pass a query, -f FILE, or run interactively in a terminal)"
+                    );
+                }
+            }
+            [cmd] if cmd == "schema" => output::schema(&mut out, format, None)?,
+            [cmd, name] if cmd == "schema" => output::schema(&mut out, format, Some(name))?,
+            [cmd] if cmd == "version" => output::version(&mut out, format)?,
+            [cmd] if cmd == "repl" => run_repl(cli, &mut out)?,
+            _ => {
+                let sql = cli.load_sql()?;
+                let history = History::resolve(cli.repo.clone(), &cli.rev)?;
+                let db = open_db(&history)?;
+                run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
+            }
+        }
     } else {
         let sql = cli.load_sql()?;
-        ensure!(!sql.contains('\0'), "SQL contains a NUL byte");
         let history = History::resolve(cli.repo.clone(), &cli.rev)?;
-        let config = Config::default().enable_autoload_extension(false)?;
-        let db =
-            Connection::open_in_memory_with_flags(config).context("opening in-memory DuckDB")?;
-        table::register::<commits::Commits>(&db, &history)?;
-        table::register::<commits::Parents>(&db, &history)?;
-        table::register::<changes::Changes>(&db, &history)?;
-        table::register::<snapshot::Files>(&db, &history)?;
-        table::register::<snapshot::Refs>(&db, &history)?;
-        table::register::<snapshot::Tags>(&db, &history)?;
-        table::register::<changes::Diff>(&db, &history)?;
-        table::register::<inspect::Blame>(&db, &history)?;
-        table::register::<inspect::ReadFile>(&db, &history)?;
-        db.execute_batch(SETUP_SQL)?;
-        // query() parses a single SELECT. Never execute a SQL preamble supplied by the caller.
-        let mut stmt = db.prepare("SELECT * FROM query(?)")?;
-        let result = stmt.query_arrow([&sql])?;
-        output::render(&mut out, result, &history, format)?;
+        let db = open_db(&history)?;
+        run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
     }
     out.flush()?;
     Ok(())
