@@ -1486,7 +1486,11 @@ fn grep_and_search_diffs_cover_revs_flags_and_edge_cases() {
         query(r, &["select * from grep('no_such_token_xyz')"])["rows"],
         json!([])
     );
-    assert!(!run(r, &["select * from grep('[unclosed')"]).status.success());
+    assert!(
+        !run(r, &["select * from grep('[unclosed')"])
+            .status
+            .success()
+    );
 
     // Subdirectory execution still returns repo-root-relative paths.
     let sub_hits = query(&r.join("src"), &["select path from grep('flag')"]);
