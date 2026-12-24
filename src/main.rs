@@ -179,7 +179,10 @@ impl QueryTimeout {
         let flag = Arc::clone(&timed_out);
         let duration = Duration::from_secs_f64(secs);
         let handle = thread::spawn(move || {
-            if matches!(rx.recv_timeout(duration), Err(mpsc::RecvTimeoutError::Timeout)) {
+            if matches!(
+                rx.recv_timeout(duration),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
                 flag.store(true, Ordering::SeqCst);
                 interrupt.interrupt();
             }
@@ -349,9 +352,9 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
                             }
                             Err(err) => eprintln!("askgit: {}", format_error(&err)),
                         },
-                        None => eprintln!(
-                            "askgit: usage: .format <table|expanded|json|jsonl|tsv|csv>"
-                        ),
+                        None => {
+                            eprintln!("askgit: usage: .format <table|expanded|json|jsonl|tsv|csv>")
+                        }
                     },
                     other => eprintln!("askgit: unknown command .{other} (try .help)"),
                 }
