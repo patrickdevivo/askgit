@@ -6,7 +6,13 @@
 
 ## Install
 
-Prebuilt binaries for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `arm64`):
+Homebrew (macOS and Linux):
+
+```sh
+brew install patrickdevivo/tap/askgit
+```
+
+Or install prebuilt binaries directly (`macOS` and `Linux`, `arm64` / `x86_64`):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/patrickdevivo/askgit/main/install.sh | sh
