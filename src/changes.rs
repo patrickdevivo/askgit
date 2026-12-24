@@ -22,6 +22,7 @@ enum Field {
     NewMode,
     Additions,
     Deletions,
+    OldPath,
     RowId,
 }
 
@@ -46,7 +47,7 @@ fields![
         "status",
         Text,
         false,
-        "A added, D deleted, M modified, T type changed"
+        "A added, D deleted, M modified, T type changed, R renamed"
     ),
     (
         OldHash,
@@ -90,26 +91,39 @@ fields![
         true,
         "Deleted lines. Computes a diff. NULL for binary data"
     ),
+    (
+        OldPath,
+        "old_path",
+        Text,
+        true,
+        "Previous path when rename detection is enabled, NULL otherwise"
+    ),
 ];
 
 #[derive(Default)]
 struct Plan {
     raw: bool,
     stats: bool,
+    renames: bool,
 }
 impl Plan {
-    fn for_fields(fields: &[Field]) -> Self {
+    fn for_fields(fields: &[Field], renames: bool) -> Self {
         use Field::*;
         Self {
             raw: fields
                 .iter()
-                .any(|f| matches!(f, Status | OldHash | NewHash | OldMode | NewMode)),
+                .any(|f| matches!(f, Status | OldHash | NewHash | OldMode | NewMode | OldPath)),
             stats: fields.iter().any(|f| matches!(f, Additions | Deletions)),
+            renames,
         }
     }
     fn diff_flags(&self, flags: &mut Vec<&'static str>) {
+        if self.renames {
+            flags.push("-M");
+        } else {
+            flags.push("--no-renames");
+        }
         flags.extend([
-            "--no-renames",
             "--no-relative",
             "--no-ext-diff",
             "--no-textconv",
@@ -140,6 +154,7 @@ impl Plan {
 #[derive(Default)]
 struct Change {
     path: String,
+    old_path: String,
     status: &'static str,
     old_hash: String,
     new_hash: String,
@@ -152,6 +167,7 @@ struct Change {
 impl Change {
     fn reset(&mut self) {
         self.path.clear();
+        self.old_path.clear();
         self.status = "";
         self.old_hash.clear();
         self.new_hash.clear();
@@ -179,6 +195,7 @@ impl Change {
             "D" => "D",
             "M" => "M",
             "T" => "T",
+            s if s.starts_with('R') => "R",
             _ => anyhow::bail!("unexpected change status: {status}"),
         };
         if old_mode != "000000" {
@@ -192,18 +209,51 @@ impl Change {
         Ok(())
     }
 
-    fn set_stats(&mut self, record: &str) -> Result<()> {
+    fn read_raw_paths(&mut self, stream: &mut GitStream) -> Result<()> {
+        if self.status == "R" {
+            self.old_path
+                .push_str(stream.next_field()?.context("missing raw old path")?);
+        }
+        self.path
+            .push_str(stream.next_field()?.context("missing raw path")?);
+        Ok(())
+    }
+
+    fn set_stats(&mut self, record: &str, stream: &mut GitStream) -> Result<()> {
         let mut parts = record.splitn(3, '\t');
         let (Some(a), Some(d), Some(path)) = (parts.next(), parts.next(), parts.next()) else {
             anyhow::bail!("invalid Git numstat record")
         };
-        if self.path.is_empty() {
-            self.path.push_str(path);
+        let counts = if (a, d) != ("-", "-") {
+            Some((a.parse()?, d.parse()?))
+        } else {
+            None
+        };
+        if path.is_empty() {
+            // In -z --numstat, renames emit an empty path followed by old_path\0new_path\0.
+            let old = stream
+                .next_field()?
+                .context("missing numstat old path")?
+                .to_owned();
+            let new = stream.next_field()?.context("missing numstat new path")?;
+            if self.path.is_empty() {
+                self.old_path = old;
+                self.path.push_str(new);
+            } else {
+                ensure!(
+                    new == self.path && old == self.old_path,
+                    "raw and numstat paths differ"
+                );
+            }
+        } else {
+            if self.path.is_empty() {
+                self.path.push_str(path);
+            }
+            ensure!(path == self.path, "raw and numstat paths differ");
         }
-        ensure!(path == self.path, "raw and numstat paths differ");
-        if (a, d) != ("-", "-") {
-            self.additions = Some(a.parse()?);
-            self.deletions = Some(d.parse()?);
+        if let Some((add, del)) = counts {
+            self.additions = Some(add);
+            self.deletions = Some(del);
         }
         Ok(())
     }
@@ -253,16 +303,12 @@ impl Parser {
             {
                 if !self.plan.stats {
                     self.scratch.set_raw(meta)?;
-                    self.scratch
-                        .path
-                        .push_str(log.next_field()?.context("missing raw path")?);
+                    self.scratch.read_raw_paths(log)?;
                     return Ok(true);
                 }
                 let mut change = Change::default();
                 change.set_raw(meta)?;
-                change
-                    .path
-                    .push_str(log.next_field()?.context("missing raw path")?);
+                change.read_raw_paths(log)?;
                 self.pending.push_back(change);
                 continue;
             }
@@ -272,7 +318,8 @@ impl Parser {
                 self.scratch.reset();
             }
             if self.plan.stats {
-                self.scratch.set_stats(record)?;
+                let record = record.to_owned();
+                self.scratch.set_stats(&record, log)?;
             } else {
                 self.scratch.path.push_str(record);
             }
@@ -308,6 +355,7 @@ fn write_change_row(
             NewHash => (!change.new_hash.is_empty()).then_some(change.new_hash.as_str()),
             OldMode => (!change.old_mode.is_empty()).then_some(change.old_mode.as_str()),
             NewMode => (!change.new_mode.is_empty()).then_some(change.new_mode.as_str()),
+            OldPath => (!change.old_path.is_empty()).then_some(change.old_path.as_str()),
             Additions | Deletions | RowId => {
                 let n = match field {
                     Additions => change.additions,
@@ -357,7 +405,7 @@ impl Scan for Changes {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = Plan::for_fields(&columns);
+        let plan = Plan::for_fields(&columns, history.renames);
         let log = history.scan("%x00%H %P", &plan.flags())?;
         Ok(Self {
             columns,
@@ -395,6 +443,7 @@ impl Scan for Changes {
 pub struct DiffArgs {
     base: String,
     head: String,
+    renames: bool,
 }
 
 pub struct Diff {
@@ -418,16 +467,12 @@ impl Diff {
             {
                 if !self.plan.stats {
                     self.scratch.set_raw(meta)?;
-                    self.scratch
-                        .path
-                        .push_str(self.stream.next_field()?.context("missing raw path")?);
+                    self.scratch.read_raw_paths(&mut self.stream)?;
                     return Ok(true);
                 }
                 let mut change = Change::default();
                 change.set_raw(meta)?;
-                change
-                    .path
-                    .push_str(self.stream.next_field()?.context("missing raw path")?);
+                change.read_raw_paths(&mut self.stream)?;
                 self.pending.push_back(change);
                 continue;
             }
@@ -437,7 +482,8 @@ impl Diff {
                 self.scratch.reset();
             }
             if self.plan.stats {
-                self.scratch.set_stats(record)?;
+                let record = record.to_owned();
+                self.scratch.set_stats(&record, &mut self.stream)?;
             } else {
                 self.scratch.path.push_str(record);
             }
@@ -449,27 +495,30 @@ impl Diff {
 impl Scan for Diff {
     const SCHEMA: &'static Schema = &Schema {
         name: "diff",
-        signature: Some("diff(base, head)"),
+        signature: Some("diff(base, head, renames := false)"),
         key: &["path"],
         columns: &[
             COLUMNS[2], COLUMNS[3], COLUMNS[4], COLUMNS[5], COLUMNS[6], COLUMNS[7], COLUMNS[8],
-            COLUMNS[9],
+            COLUMNS[9], COLUMNS[10],
         ],
-        scope: "Net path changes between two resolved trees (base to head), including merge changes. Moves are D and A.",
+        scope: "Net path changes between two resolved trees (base to head), including merge changes. Moves are D and A unless renames := true (or --renames).",
     };
     type Args = DiffArgs;
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
         Some(vec![
             LogicalTypeId::Varchar.into(),
             LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
         ])
     }
     fn bind(info: &BindInfo, history: &History) -> Result<Self::Args> {
         let base = info.get_parameter(0).to_string();
         let head = info.get_parameter(1).to_string();
+        let renames = info.get_parameter(2).to_int64() != 0;
         Ok(DiffArgs {
             base: history.resolve_tree(&base)?,
             head: history.resolve_tree(&head)?,
+            renames,
         })
     }
     fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
@@ -487,7 +536,7 @@ impl Scan for Diff {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = Plan::for_fields(&columns);
+        let plan = Plan::for_fields(&columns, args.renames || history.renames);
         let mut cmd = git(&history.repo);
         cmd.args(plan.diff_tree_flags())
             .args([args.base.as_str(), args.head.as_str(), "--"]);
@@ -581,7 +630,7 @@ impl Scan for SearchDiffs {
                 }
             })
             .collect::<Result<Vec<_>>>()?;
-        let plan = Plan::for_fields(&columns);
+        let plan = Plan::for_fields(&columns, history.renames);
         let pickaxe = if args.regex {
             format!("-G{}", args.pattern)
         } else {
@@ -633,13 +682,16 @@ mod tests {
     #[test]
     fn plan_only_requests_necessary_work() {
         use Field::*;
-        let flags = |fields: &[Field]| Plan::for_fields(fields).flags();
-        assert!(flags(&[Commit, Path]).contains(&"--name-only"));
-        assert!(!flags(&[Commit, Path]).contains(&"--numstat"));
-        assert!(flags(&[OldHash]).contains(&"--raw"));
-        assert!(!flags(&[Status]).contains(&"--numstat"));
-        assert!(!flags(&[Additions]).contains(&"--raw"));
-        assert!(flags(&[Deletions, NewMode]).contains(&"--numstat"));
-        assert!(flags(&[Deletions, NewMode]).contains(&"--raw"));
+        let flags = |fields: &[Field], renames: bool| Plan::for_fields(fields, renames).flags();
+        assert!(flags(&[Commit, Path], false).contains(&"--name-only"));
+        assert!(flags(&[Commit, Path], false).contains(&"--no-renames"));
+        assert!(flags(&[Commit, Path], true).contains(&"-M"));
+        assert!(!flags(&[Commit, Path], false).contains(&"--numstat"));
+        assert!(flags(&[OldHash], false).contains(&"--raw"));
+        assert!(flags(&[OldPath], true).contains(&"--raw"));
+        assert!(!flags(&[Status], false).contains(&"--numstat"));
+        assert!(!flags(&[Additions], false).contains(&"--raw"));
+        assert!(flags(&[Deletions, NewMode], false).contains(&"--numstat"));
+        assert!(flags(&[Deletions, NewMode], false).contains(&"--raw"));
     }
 }

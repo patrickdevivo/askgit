@@ -20,7 +20,7 @@ One row per reachable commit, including empty commits and merges. Default scope 
 | subject | VARCHAR | Git's subject line |
 | message | VARCHAR | Full Git message including subject and embedded newlines |
 
-Times use UTC by convention so DuckDB can apply date functions without ICU. Git's original offset is not preserved. Identity aliases are distinct. No mailmap rewriting. Raw identities may overcount people. Missing history in shallow repositories can appear to be roots. Never infer repository inception solely from a zero parent count in a shallow checkout.
+Times use UTC by convention so DuckDB can apply date functions without ICU. Git's original offset is not preserved. Identities are raw by default; pass `--mailmap` to canonicalize names and emails via `.mailmap`. Missing history in shallow repositories can appear to be roots. Never infer repository inception solely from a zero parent count in a shallow checkout.
 
 SQL gives no implicit ordering guarantee. Add `ORDER BY committed_at DESC, commit_hash` for reproducible reporting. Timestamps do not establish ancestry. Avoid reading the full message for metadata queries.
 
@@ -33,10 +33,11 @@ One row per path changed in a non-merge commit. The key is `(commit_hash, path)`
 | commit_hash | VARCHAR | Full child commit ID |
 | parent_hash | VARCHAR | Full parent commit ID, NULL at a root |
 | path | VARCHAR | Exact repository-relative UTF-8 path, including any tabs and newlines |
-| status | VARCHAR | A addition, M edit or mode change, D deletion, T type change |
+| status | VARCHAR | A addition, M edit or mode change, D deletion, T type change, R rename (when `--renames` is set) |
 | old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
 | old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
 | additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+| old_path | VARCHAR | Previous path when `--renames` detects a rename, NULL otherwise |
 
 Compare roots with the empty tree. Empty commits have no changes. Moves appear as D and A. Merge-only edits are omitted. Counts describe individual edits and are not the net difference between endpoints. A mode-only change can have two measured zeroes. Shallow checkouts are rejected for this table. A query over commits alone still works there.
 
@@ -97,17 +98,18 @@ One row per local `refs/tags/*` entry at scan time, independent of `--rev`. Cove
 
 `askgit schema --json` lists parameterized Git primitives under `table_functions`.
 
-### diff(base, head)
+### diff(base, head, renames := false)
 
-Net path changes between two resolved trees (`base` to `head`), including changes introduced by merges. Both arguments accept any single commit, branch, tag or tree revision. Moves appear as `D` and `A` (`--no-renames`). Primary key is `path`. Selecting only `path` skips raw metadata and line diffs.
+Net path changes between two resolved trees (`base` to `head`), including changes introduced by merges. Both arguments accept any single commit, branch, tag or tree revision. Moves appear as `D` and `A` by default, or as `R` with `old_path` populated when `renames := true` (or `--renames`). Primary key is `path`. Selecting only `path` skips raw metadata and line diffs.
 
 | Column | SQL type | Meaning |
 |---|---|---|
 | path | VARCHAR | Exact repository-relative UTF-8 path |
-| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change |
+| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change, `R` rename |
 | old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
 | old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
 | additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+| old_path | VARCHAR | Previous path when `renames := true` (or `--renames`) detects a rename, NULL otherwise |
 
 ### blame(path, rev := NULL)
 
