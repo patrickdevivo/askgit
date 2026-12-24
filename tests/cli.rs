@@ -936,7 +936,7 @@ fn cli_file_stdin_and_compact_formats() {
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
     assert_eq!(schema["tables"].as_array().unwrap().len(), 6);
-    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 3);
+    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 5);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
     assert!(run(r, &["--csv", "schema"]).status.success());
@@ -1420,4 +1420,106 @@ fn schema_filter_timeout_and_repl() {
     assert!(stdout.contains(r#"{"subject":"hello"}"#));
     assert!(stdout.contains("Expanded display is on."));
     assert!(stdout.contains("parent_number"));
+}
+
+#[test]
+fn grep_and_search_diffs_cover_revs_flags_and_edge_cases() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    // Unborn HEAD returns 0 rows cleanly for both table functions.
+    assert_eq!(
+        query(r, &["select * from grep('hello')"])["rows"],
+        json!([])
+    );
+    assert_eq!(
+        query(r, &["select * from search_diffs('hello')"])["rows"],
+        json!([])
+    );
+
+    fs::create_dir(r.join("src")).unwrap();
+    fs::write(r.join("src/a.rs"), "fn alpha() {}\n// TODO: old\n").unwrap();
+    fs::write(r.join("notes.txt"), "flag --timeout works\n").unwrap();
+    fs::write(r.join("bin.dat"), b"binary\0alpha\0data").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "c1"]);
+    let c1 = git(r, &["rev-parse", "HEAD"]);
+
+    fs::write(r.join("src/a.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    fs::write(r.join("src/b.rs"), "// todo: new\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "c2"]);
+    let c2 = git(r, &["rev-parse", "HEAD"]);
+
+    // grep skips binary files, supports ignore_case, pathspec, fixed, leading "-", and rev.
+    let todos_sql = "select path, line_no, line \
+                     from grep('TODO', pathspec := 'src/', ignore_case := true) \
+                     order by path, line_no";
+    let todos = query(r, &[todos_sql]);
+    assert_eq!(
+        todos["rows"],
+        json!([{"path": "src/b.rs", "line_no": 1, "line": "// todo: new"}])
+    );
+
+    let old_todos = query(
+        r,
+        &["select path, line_no, line from grep('TODO', rev := 'HEAD~1')"],
+    );
+    assert_eq!(
+        old_todos["rows"],
+        json!([{"path": "src/a.rs", "line_no": 2, "line": "// TODO: old"}])
+    );
+
+    // Leading "-" pattern with fixed := true and binary skip check.
+    let dash = query(
+        r,
+        &["select path, line_no from grep('--timeout', fixed := true)"],
+    );
+    assert_eq!(dash["rows"], json!([{"path": "notes.txt", "line_no": 1}]));
+
+    let alpha = query(r, &["select path from grep('alpha') order by path"]);
+    assert_eq!(alpha["rows"], json!([{"path": "src/a.rs"}]));
+
+    // Zero matches returns 0 rows (not an error); invalid regex returns an error.
+    assert_eq!(
+        query(r, &["select * from grep('no_such_token_xyz')"])["rows"],
+        json!([])
+    );
+    assert!(
+        !run(r, &["select * from grep('[unclosed')"])
+            .status
+            .success()
+    );
+
+    // Subdirectory execution still returns repo-root-relative paths.
+    let sub_hits = query(&r.join("src"), &["select path from grep('flag')"]);
+    assert_eq!(sub_hits["rows"], json!([{"path": "notes.txt"}]));
+
+    // search_diffs(-S) finds c1 (added TODO) and c2 (removed TODO from a.rs).
+    let pickaxe_sql = "select commit_hash, path, status, additions, deletions \
+                       from search_diffs('TODO') order by status, path";
+    let pickaxe = query(r, &[pickaxe_sql]);
+    assert_eq!(
+        pickaxe["rows"],
+        json!([
+            {"commit_hash": c1, "path": "src/a.rs", "status": "A", "additions": 2, "deletions": 0},
+            {"commit_hash": c2, "path": "src/a.rs", "status": "M", "additions": 1, "deletions": 1}
+        ])
+    );
+
+    // search_diffs with regex := true (-G) and ignore_case := true finds both c1 and c2 across paths.
+    let regex_sql = "select s.commit_hash, c.subject, s.path \
+                     from search_diffs('todo|beta', regex := true, ignore_case := true) s \
+                     join commits c using (commit_hash) \
+                     order by c.subject, s.path";
+    let regex_hits = query(r, &[regex_sql]);
+    assert_eq!(
+        regex_hits["rows"],
+        json!([
+            {"commit_hash": c1, "subject": "c1", "path": "src/a.rs"},
+            {"commit_hash": c2, "subject": "c2", "path": "src/a.rs"},
+            {"commit_hash": c2, "subject": "c2", "path": "src/b.rs"}
+        ])
+    );
 }
