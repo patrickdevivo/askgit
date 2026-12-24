@@ -51,7 +51,8 @@ jobs:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-${{ matrix.target }}
+          shared-key: release-${{ matrix.target }}
+          cache-on-failure: true
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Smoke-test native binary
@@ -105,3 +106,68 @@ jobs:
             askgit-*.tar.gz \
             askgit-*.tar.gz.sha256 \
             checksums.txt
+      - name: Update Homebrew tap formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          HOMEBREW_TAP_REPO: patrickdevivo/homebrew-tap
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "Skipping Homebrew tap update (HOMEBREW_TAP_TOKEN secret not set)."
+            exit 0
+          fi
+          version="${GITHUB_REF_NAME#v}"
+          sha_mac_arm="$(awk '{print $1}' dist/askgit-aarch64-apple-darwin.tar.gz.sha256)"
+          sha_mac_x64="$(awk '{print $1}' dist/askgit-x86_64-apple-darwin.tar.gz.sha256)"
+          sha_lin_arm="$(awk '{print $1}' dist/askgit-aarch64-unknown-linux-gnu.tar.gz.sha256)"
+          sha_lin_x64="$(awk '{print $1}' dist/askgit-x86_64-unknown-linux-gnu.tar.gz.sha256)"
+
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" tap
+          mkdir -p tap/Formula
+          cat > tap/Formula/askgit.rb <<EOF
+          class Askgit < Formula
+            desc "Query local Git history with SQL"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+            version "${version}"
+            license "MIT"
+
+            on_macos do
+              on_arm do
+                url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/askgit-aarch64-apple-darwin.tar.gz"
+                sha256 "${sha_mac_arm}"
+              end
+              on_intel do
+                url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/askgit-x86_64-apple-darwin.tar.gz"
+                sha256 "${sha_mac_x64}"
+              end
+            end
+
+            on_linux do
+              on_arm do
+                url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/askgit-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "${sha_lin_arm}"
+              end
+              on_intel do
+                url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v${version}/askgit-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "${sha_lin_x64}"
+              end
+            end
+
+            def install
+              bin.install "askgit"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{bin}/askgit --version")
+            end
+          end
+          EOF
+
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/askgit.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "askgit ${version}"
+            git push
+          fi

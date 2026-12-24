@@ -12,9 +12,11 @@ Prebuilt binaries for macOS (`arm64`, `x86_64`) and Linux (`x86_64`, `arm64`):
 curl -fsSL https://raw.githubusercontent.com/patrickdevivo/askgit/main/install.sh | sh
 ```
 
-Or build from source with Cargo (requires Rust 1.88+ and a C++ toolchain):
+Or install via `cargo-binstall` / build from source with Cargo (requires Rust 1.88+ and a C++ toolchain):
 
 ```sh
+cargo binstall --git https://github.com/patrickdevivo/askgit askgit
+# or build from source:
 cargo install --git https://github.com/patrickdevivo/askgit --locked
 ```
 
