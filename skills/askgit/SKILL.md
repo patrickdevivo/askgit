@@ -9,11 +9,11 @@ Use `askgit` when a Git question needs grouping, joining, window functions, rege
 
 ## Discover the schema
 
-Run `askgit --help` for the compact table and column cheat sheet (all 6 tables and 3 table functions in one call), or `askgit schema --json` for full column types and descriptions.
+Run `askgit --help` for the compact table and column cheat sheet (all 6 tables and 5 table functions in one call), `askgit schema <name>` for a single relation, or `askgit schema --json` for full column types and descriptions.
 
 ## Core workflow
 
-- Always pass `--repo PATH` when not already in the target repository, and `--rev A..B` (two-dot range) to bound large histories.
+- Always pass `--repo PATH` when not already in the target repository, `--rev A..B` (two-dot range) to bound large histories, and `--timeout SECONDS` when running exploratory queries on huge repositories.
 - Prefer `--tsv` or `--jsonl` to minimize output tokens; use `--json` when you need the pinned revision and column type metadata.
 - Pass `-f query.sql` or `-` (stdin) for multi-CTE queries instead of complex shell quoting.
 - Select only the columns you need—projection pushdown skips expensive Git work:

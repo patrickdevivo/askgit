@@ -1496,6 +1496,27 @@ fn grep_and_search_diffs_cover_revs_flags_and_edge_cases() {
     let sub_hits = query(&r.join("src"), &["select path from grep('flag')"]);
     assert_eq!(sub_hits["rows"], json!([{"path": "notes.txt"}]));
 
+    // Hostile grep.* Git config must not corrupt grep() output.
+    for (k, v) in [
+        ("grep.column", "true"),
+        ("grep.heading", "true"),
+        ("grep.break", "true"),
+        ("grep.patternType", "fixed"),
+    ] {
+        git(r, &["config", k, v]);
+    }
+    let hostile = query(
+        r,
+        &["select path, line_no, line from grep('alpha|beta') order by path, line_no"],
+    );
+    assert_eq!(
+        hostile["rows"],
+        json!([
+            {"path": "src/a.rs", "line_no": 1, "line": "fn alpha() {}"},
+            {"path": "src/a.rs", "line_no": 2, "line": "fn beta() {}"}
+        ])
+    );
+
     // search_diffs(-S) finds c1 (added TODO) and c2 (removed TODO from a.rs).
     let pickaxe_sql = "select commit_hash, path, status, additions, deletions \
                        from search_diffs('TODO') order by status, path";
