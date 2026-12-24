@@ -6,7 +6,7 @@ use crate::{
     snapshot::{Files, Refs, Tags},
     table::{Scan, Schema},
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use duckdb::{
     Arrow,
@@ -19,7 +19,9 @@ use duckdb::{
     },
 };
 use serde_json::{Value, json};
-use std::{io::Write, sync::Arc};
+use std::{collections::VecDeque, io::Write, sync::Arc};
+
+const TTY_PREVIEW_EDGE: usize = 20;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -41,8 +43,8 @@ pub fn version(out: &mut impl Write, format: Format) -> Result<()> {
     Ok(())
 }
 
-pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
-    let tables = [
+pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Result<()> {
+    let all_tables = [
         Commits::SCHEMA,
         Changes::SCHEMA,
         Files::SCHEMA,
@@ -50,21 +52,45 @@ pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
         Parents::SCHEMA,
         Tags::SCHEMA,
     ];
-    let functions = [Diff::SCHEMA, Blame::SCHEMA, ReadFile::SCHEMA];
+    let all_functions = [Diff::SCHEMA, Blame::SCHEMA, ReadFile::SCHEMA];
+    let (tables, functions): (Vec<&Schema>, Vec<&Schema>) = if let Some(raw) = filter {
+        let target = raw.trim_end_matches("()");
+        let matched_tables: Vec<_> = all_tables
+            .into_iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(target))
+            .collect();
+        let matched_functions: Vec<_> = all_functions
+            .into_iter()
+            .filter(|s| s.name.eq_ignore_ascii_case(target))
+            .collect();
+        if matched_tables.is_empty() && matched_functions.is_empty() {
+            bail!(
+                "unknown table or function {raw:?}; run `askgit schema` to list available relations"
+            );
+        }
+        (matched_tables, matched_functions)
+    } else {
+        (all_tables.to_vec(), all_functions.to_vec())
+    };
     match format {
         Format::Json => {
+            let table_json: Vec<_> = tables.iter().copied().map(schema_json).collect();
+            let func_json: Vec<_> = functions.iter().copied().map(schema_json).collect();
             writeln!(
                 out,
                 "{}",
                 json!({
                     "version": 1,
-                    "tables": tables.map(schema_json),
-                    "table_functions": functions.map(schema_json),
+                    "tables": table_json,
+                    "table_functions": func_json,
                 })
             )?;
         }
         Format::Jsonl => {
-            for (kind, list) in [("table", tables.as_slice()), ("table_function", &functions)] {
+            for (kind, list) in [
+                ("table", tables.as_slice()),
+                ("table_function", functions.as_slice()),
+            ] {
                 for s in list {
                     let mut entry = schema_json(s);
                     entry["kind"] = json!(kind);
@@ -74,7 +100,10 @@ pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
         }
         Format::Tsv => {
             writeln!(out, "kind\trelation\tcolumn\ttype\tnullable\tdescription")?;
-            for (kind, list) in [("table", tables.as_slice()), ("table_function", &functions)] {
+            for (kind, list) in [
+                ("table", tables.as_slice()),
+                ("table_function", functions.as_slice()),
+            ] {
                 for s in list {
                     let relation = s.signature.unwrap_or(s.name);
                     for c in s.columns {
@@ -91,7 +120,10 @@ pub fn schema(out: &mut impl Write, format: Format) -> Result<()> {
         }
         Format::Csv => {
             writeln!(out, "kind,relation,column,type,nullable,description")?;
-            for (kind, list) in [("table", tables.as_slice()), ("table_function", &functions)] {
+            for (kind, list) in [
+                ("table", tables.as_slice()),
+                ("table_function", functions.as_slice()),
+            ] {
                 for s in list {
                     let relation = s.signature.unwrap_or(s.name);
                     for c in s.columns {
@@ -327,18 +359,158 @@ fn fit_widths(natural: &[usize], floors: &[usize], budget: usize) -> Vec<usize> 
     widths
 }
 
+struct TableRows {
+    head: Vec<Vec<String>>,
+    tail: VecDeque<Vec<String>>,
+    total: usize,
+    cap: Option<usize>,
+}
+
+impl TableRows {
+    fn new(cap: Option<usize>) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: VecDeque::new(),
+            total: 0,
+            cap,
+        }
+    }
+
+    fn push(&mut self, row: Vec<String>) {
+        self.total += 1;
+        let Some(edge) = self.cap else {
+            self.head.push(row);
+            return;
+        };
+        if self.head.len() < edge {
+            self.head.push(row);
+        } else {
+            if self.tail.len() == edge {
+                self.tail.pop_front();
+            }
+            self.tail.push_back(row);
+        }
+    }
+
+    fn elided(&self) -> bool {
+        self.cap.is_some_and(|edge| self.total > edge * 2)
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &Vec<String>> {
+        self.head.iter().chain(self.tail.iter())
+    }
+}
+
+fn use_color() -> bool {
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty())
+}
+
+fn is_border_char(c: char) -> bool {
+    matches!(
+        c,
+        '┌' | '─' | '┬' | '┐' | '│' | '┆' | '╞' | '═' | '╪' | '╡' | '└' | '┴' | '┘'
+    )
+}
+
+fn write_styled_table(out: &mut impl Write, rendered: &str, color: bool) -> Result<()> {
+    if !color {
+        writeln!(out, "{rendered}")?;
+        return Ok(());
+    }
+    for line in rendered.lines() {
+        let mut in_dim = false;
+        for c in line.chars() {
+            let border = is_border_char(c);
+            if border && !in_dim {
+                out.write_all(b"\x1b[2m")?;
+                in_dim = true;
+            } else if !border && in_dim {
+                out.write_all(b"\x1b[0m")?;
+                in_dim = false;
+            }
+            let mut buf = [0u8; 4];
+            out.write_all(c.encode_utf8(&mut buf).as_bytes())?;
+        }
+        if in_dim {
+            out.write_all(b"\x1b[0m")?;
+        }
+        out.write_all(b"\n")?;
+    }
+    Ok(())
+}
+
+fn write_table_footer(
+    out: &mut impl Write,
+    rows: &TableRows,
+    col_count: usize,
+    hidden_cols: usize,
+    color: bool,
+) -> Result<()> {
+    let rows_elided = rows.elided();
+    if !rows_elided && hidden_cols == 0 {
+        return Ok(());
+    }
+    let row_word = if rows.total == 1 { "row" } else { "rows" };
+    let msg = match (rows_elided, hidden_cols > 0) {
+        (true, true) => {
+            let edge = rows.cap.unwrap_or(TTY_PREVIEW_EDGE);
+            format!(
+                "({} {row_word} [showing first/last {edge}], {col_count} columns [{hidden_cols} hidden]; pass LIMIT, -x, or --json)",
+                rows.total
+            )
+        }
+        (true, false) => {
+            let edge = rows.cap.unwrap_or(TTY_PREVIEW_EDGE);
+            format!(
+                "({} {row_word}; showing first {edge} and last {edge}; pass LIMIT or --tsv for all rows)",
+                rows.total
+            )
+        }
+        (false, true) => format!(
+            "({} {row_word}, {col_count} columns: {hidden_cols} hidden; use -x for vertical view or --json for full output)",
+            rows.total
+        ),
+        (false, false) => unreachable!(),
+    };
+    if color {
+        writeln!(out, "\x1b[2m{msg}\x1b[0m")?;
+    } else {
+        writeln!(out, "{msg}")?;
+    }
+    Ok(())
+}
+
+fn add_preview_rows(
+    table: &mut Table,
+    rows: &TableRows,
+    displayed_cols: usize,
+    mut format_row: impl FnMut(&[String]) -> Vec<String>,
+) {
+    for row in &rows.head {
+        table.add_row(format_row(row));
+    }
+    if rows.elided() {
+        table.add_row(vec!["…".to_owned(); displayed_cols]);
+    }
+    for row in &rows.tail {
+        table.add_row(format_row(row));
+    }
+}
+
 fn render_table(
     out: &mut impl Write,
     headers: &[String],
-    rows: &[Vec<String>],
+    rows: &TableRows,
     max_width: Option<usize>,
+    color: bool,
 ) -> Result<()> {
     if headers.is_empty() {
         return Ok(());
     }
     let header_w: Vec<usize> = headers.iter().map(|h| display_width(h)).collect();
     let mut natural_w = header_w.clone();
-    for row in rows {
+    for row in rows.iter() {
         for (w, cell) in natural_w.iter_mut().zip(row) {
             *w = (*w).max(display_width(cell));
         }
@@ -349,10 +521,9 @@ fn render_table(
 
     let Some(limit) = max_width.filter(|&w| table_width(&natural_w) > w) else {
         table.set_header(headers);
-        for row in rows {
-            table.add_row(row);
-        }
-        writeln!(out, "{table}")?;
+        add_preview_rows(&mut table, rows, headers.len(), |row| row.to_vec());
+        write_styled_table(out, &table.to_string(), color)?;
+        write_table_footer(out, rows, headers.len(), 0, color)?;
         return Ok(());
     };
 
@@ -377,15 +548,14 @@ fn render_table(
                 .zip(&widths)
                 .map(|(h, &w)| truncate_cell(h, w)),
         );
-        for row in rows {
-            table.add_row(
-                row.iter()
-                    .zip(&widths)
-                    .map(|(c, &w)| truncate_cell(c, w))
-                    .collect::<Vec<_>>(),
-            );
-        }
-        writeln!(out, "{table}")?;
+        add_preview_rows(&mut table, rows, headers.len(), |row| {
+            row.iter()
+                .zip(&widths)
+                .map(|(c, &w)| truncate_cell(c, w))
+                .collect()
+        });
+        write_styled_table(out, &table.to_string(), color)?;
+        write_table_footer(out, rows, headers.len(), 0, color)?;
         return Ok(());
     }
 
@@ -450,7 +620,7 @@ fn render_table(
     }
     table.set_header(hdr_cells);
 
-    for row in rows {
+    add_preview_rows(&mut table, rows, displayed, |row| {
         let mut cells = Vec::with_capacity(displayed);
         for (&c, &w) in left.iter().zip(left_w) {
             cells.push(truncate_cell(&row[c], w));
@@ -459,17 +629,11 @@ fn render_table(
         for (&c, &w) in right.iter().zip(right_w) {
             cells.push(truncate_cell(&row[c], w));
         }
-        table.add_row(cells);
-    }
+        cells
+    });
 
-    writeln!(out, "{table}")?;
-    let row_word = if rows.len() == 1 { "row" } else { "rows" };
-    writeln!(
-        out,
-        "({} {row_word}, {} columns: {hidden} hidden; use -x for vertical view or --json for full output)",
-        rows.len(),
-        headers.len()
-    )?;
+    write_styled_table(out, &table.to_string(), color)?;
+    write_table_footer(out, rows, headers.len(), hidden, color)?;
     Ok(())
 }
 
@@ -478,35 +642,53 @@ fn render_expanded(
     result: Arrow<'_>,
     headers: &[String],
     term_width: Option<usize>,
+    color: bool,
 ) -> Result<()> {
     let label_width = headers.iter().map(|h| display_width(h)).max().unwrap_or(0);
     let rule_width = term_width.unwrap_or(72).clamp(40, 100);
     let blank = " ".repeat(label_width);
+    let sep = if color { "\x1b[2m│\x1b[0m" } else { "│" };
     let mut record = 0usize;
     for batch in result {
         for row in 0..batch.num_rows() {
             record += 1;
             let title = format!("─[ RECORD {record} ]");
-            let dashes = rule_width.saturating_sub(display_width(&title)).max(3);
-            writeln!(out, "{title}{}", "─".repeat(dashes))?;
+            let dashes = "─".repeat(rule_width.saturating_sub(display_width(&title)).max(3));
+            if color {
+                writeln!(out, "\x1b[2m{title}{dashes}\x1b[0m")?;
+            } else {
+                writeln!(out, "{title}{dashes}")?;
+            }
             for (header, col) in headers.iter().zip(batch.columns()) {
-                let text = match value(col.as_ref(), row)? {
-                    Value::String(s) => visible_multiline(&s),
-                    Value::Null => "NULL".into(),
-                    v => v.to_string(),
+                let (text, is_null) = match value(col.as_ref(), row)? {
+                    Value::String(s) => (visible_multiline(&s), false),
+                    Value::Null => ("NULL".into(), true),
+                    v => (v.to_string(), false),
                 };
                 let pad = " ".repeat(label_width.saturating_sub(display_width(header)));
                 let mut lines = text.split('\n');
                 let first_line = lines.next().unwrap_or("");
-                writeln!(out, "{header}{pad} │ {first_line}")?;
+                if color {
+                    if is_null {
+                        writeln!(out, "\x1b[1m{header}\x1b[0m{pad} {sep} \x1b[2mNULL\x1b[0m")?;
+                    } else {
+                        writeln!(out, "\x1b[1m{header}\x1b[0m{pad} {sep} {first_line}")?;
+                    }
+                } else {
+                    writeln!(out, "{header}{pad} {sep} {first_line}")?;
+                }
                 for line in lines {
-                    writeln!(out, "{blank} │ {line}")?;
+                    writeln!(out, "{blank} {sep} {line}")?;
                 }
             }
         }
     }
     if record == 0 {
-        writeln!(out, "(0 rows)")?;
+        if color {
+            writeln!(out, "\x1b[2m(0 rows)\x1b[0m")?;
+        } else {
+            writeln!(out, "(0 rows)")?;
+        }
     }
     Ok(())
 }
@@ -721,10 +903,16 @@ pub fn render(
     } else {
         Vec::new()
     };
+    let term_width = if matches!(format, Format::Table | Format::Expanded) {
+        terminal_width()
+    } else {
+        None
+    };
+    let color = matches!(format, Format::Table | Format::Expanded) && use_color();
     if format == Format::Expanded {
-        return render_expanded(out, result, &headers, terminal_width());
+        return render_expanded(out, result, &headers, term_width, color);
     }
-    let mut table_rows: Vec<Vec<String>> = Vec::new();
+    let mut table_rows = TableRows::new(term_width.map(|_| TTY_PREVIEW_EDGE));
     match format {
         Format::Json => {
             let columns: Vec<_> = fields
@@ -813,7 +1001,7 @@ pub fn render(
     match format {
         Format::Json => writeln!(out, "]}}")?,
         Format::Jsonl | Format::Tsv | Format::Csv | Format::Expanded => {}
-        Format::Table => render_table(out, &headers, &table_rows, terminal_width())?,
+        Format::Table => render_table(out, &headers, &table_rows, term_width, color)?,
     }
     Ok(())
 }
@@ -826,12 +1014,20 @@ mod tests {
         items.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn make_rows(rows: Vec<Vec<String>>, cap: Option<usize>) -> TableRows {
+        let mut tr = TableRows::new(cap);
+        for row in rows {
+            tr.push(row);
+        }
+        tr
+    }
+
     #[test]
     fn narrow_table_renders_without_elision() {
         let headers = to_strings(&["path", "commits"]);
-        let rows = vec![to_strings(&["src/main.rs", "42"])];
+        let rows = make_rows(vec![to_strings(&["src/main.rs", "42"])], Some(20));
         let mut buf = Vec::new();
-        render_table(&mut buf, &headers, &rows, Some(80)).unwrap();
+        render_table(&mut buf, &headers, &rows, Some(80), false).unwrap();
         let out = String::from_utf8(buf).unwrap();
         assert!(out.contains("src/main.rs"));
         assert!(!out.contains('…'));
@@ -841,13 +1037,16 @@ mod tests {
     #[test]
     fn wide_cells_truncate_to_fit_terminal_width() {
         let headers = to_strings(&["commit_hash", "subject", "message"]);
-        let rows = vec![to_strings(&[
-            "23b323cf75455c3208fcb5b3880183437539b6df",
-            "Release v1.1.0 with bundled DuckDB json support",
-            &"x".repeat(200),
-        ])];
+        let rows = make_rows(
+            vec![to_strings(&[
+                "23b323cf75455c3208fcb5b3880183437539b6df",
+                "Release v1.1.0 with bundled DuckDB json support",
+                &"x".repeat(200),
+            ])],
+            Some(20),
+        );
         let mut buf = Vec::new();
-        render_table(&mut buf, &headers, &rows, Some(90)).unwrap();
+        render_table(&mut buf, &headers, &rows, Some(90), false).unwrap();
         let out = String::from_utf8(buf).unwrap();
         for line in out.lines() {
             assert!(
@@ -875,21 +1074,24 @@ mod tests {
             "subject",
             "message",
         ]);
-        let rows = vec![to_strings(&[
-            "23b323cf75455c3208fcb5b3880183437539b6df",
-            "73c99355e00ea718ef52ea8e66030f543dd3fb5b",
-            "1",
-            "Patrick DeVivo",
-            "patrick@example.org",
-            "2026-12-21T03:49:23Z",
-            "Patrick DeVivo",
-            "patrick@example.org",
-            "2026-12-21T03:49:23Z",
-            "Release v1.1.0",
-            "Release v1.1.0\\n\\nFull body here",
-        ])];
+        let rows = make_rows(
+            vec![to_strings(&[
+                "23b323cf75455c3208fcb5b3880183437539b6df",
+                "73c99355e00ea718ef52ea8e66030f543dd3fb5b",
+                "1",
+                "Patrick DeVivo",
+                "patrick@example.org",
+                "2026-12-21T03:49:23Z",
+                "Patrick DeVivo",
+                "patrick@example.org",
+                "2026-12-21T03:49:23Z",
+                "Release v1.1.0",
+                "Release v1.1.0\\n\\nFull body here",
+            ])],
+            Some(20),
+        );
         let mut buf = Vec::new();
-        render_table(&mut buf, &headers, &rows, Some(100)).unwrap();
+        render_table(&mut buf, &headers, &rows, Some(100), false).unwrap();
         let out = String::from_utf8(buf).unwrap();
         let lines: Vec<&str> = out.lines().collect();
         let footer = lines.last().unwrap();
@@ -905,6 +1107,25 @@ mod tests {
         assert!(out.contains("commit_hash"));
         assert!(out.contains("message"));
         assert!(out.contains(" ┆ … ┆ "));
+    }
+
+    #[test]
+    fn tty_row_preview_shows_first_and_last_edges() {
+        let headers = to_strings(&["n"]);
+        let raw: Vec<Vec<String>> = (1..=55).map(|i| vec![format!("row-{i}")]).collect();
+        let rows = make_rows(raw, Some(20));
+        assert_eq!(rows.total, 55);
+        assert!(rows.elided());
+        let mut buf = Vec::new();
+        render_table(&mut buf, &headers, &rows, Some(80), true).unwrap();
+        let out = String::from_utf8(buf).unwrap();
+        assert!(out.contains("row-1"));
+        assert!(out.contains("row-20"));
+        assert!(!out.contains("row-25"));
+        assert!(out.contains("row-36"));
+        assert!(out.contains("row-55"));
+        assert!(out.contains("55 rows; showing first 20 and last 20"));
+        assert!(out.contains("\x1b[2m"));
     }
 
     #[test]

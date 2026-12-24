@@ -1352,3 +1352,72 @@ fn expanded_output_and_version_command() {
     assert!(empty.status.success());
     assert_eq!(std::str::from_utf8(&empty.stdout).unwrap(), "(0 rows)\n");
 }
+
+#[test]
+fn schema_filter_timeout_and_repl() {
+    use std::{io::Write, process::Stdio};
+    let tmp = repo();
+    let r = tmp.path();
+    git(r, &["commit", "--allow-empty", "-m", "hello"]);
+
+    // askgit schema <name> filters to a single table or table function.
+    let single = query(r, &["schema", "commits"]);
+    assert_eq!(single["tables"].as_array().unwrap().len(), 1);
+    assert_eq!(single["tables"][0]["name"], "commits");
+    assert!(single["table_functions"].as_array().unwrap().is_empty());
+
+    let func = query(r, &["schema", "diff()"]);
+    assert!(func["tables"].as_array().unwrap().is_empty());
+    assert_eq!(func["table_functions"].as_array().unwrap().len(), 1);
+    assert_eq!(func["table_functions"][0]["name"], "diff");
+
+    let missing = run(r, &["--json", "schema", "nope"]);
+    assert!(!missing.status.success());
+    let err: Value = serde_json::from_slice(&missing.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("unknown table"));
+
+    // --timeout rejects non-positive durations and interrupts slow queries.
+    let bad_timeout = run(r, &["--timeout", "0", "select 1"]);
+    assert!(!bad_timeout.status.success());
+
+    let slow = run(
+        r,
+        &[
+            "--timeout",
+            "0.05",
+            "--json",
+            "select count(*) from range(5000000000)",
+        ],
+    );
+    assert!(!slow.status.success());
+    let err: Value = serde_json::from_slice(&slow.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("timed out"));
+
+    // askgit repl runs multi-line SQL and dot commands cleanly.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args(["--repo", r.to_str().unwrap(), "repl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b".format jsonl\nSELECT subject\nFROM commits;\n.expanded\n.schema parents\n.quit\n",
+        )
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = std::str::from_utf8(&out.stdout).unwrap();
+    assert!(stdout.contains("Output format set to jsonl."));
+    assert!(stdout.contains(r#"{"subject":"hello"}"#));
+    assert!(stdout.contains("Expanded display is on."));
+    assert!(stdout.contains("parent_number"));
+}

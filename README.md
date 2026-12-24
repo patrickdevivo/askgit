@@ -159,12 +159,13 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `--rev REV` | Commit, branch, tag, or two-dot range `A..B` (default `HEAD`) |
 | `-f, --file PATH` | Read SQL from a file, or `-` for stdin (positional `-` also reads stdin) |
 | `-x, --expanded` | One field per line in vertical record format (useful for wide `SELECT *` queries) |
+| `--timeout SECONDS` | Abort the query if it runs longer than `SECONDS` |
 | `--json` | JSON envelope with repo path, pinned revision, Arrow column types, and rows |
 | `--jsonl` | One compact JSON object per row (NDJSON) |
 | `--tsv` | Escaped tab-separated values with a header row |
 | `--csv` | RFC 4180 comma-separated values with a header row |
 
-Terminal tables automatically fit your terminal width, truncating long cells and collapsing middle columns with `…` when needed. Use `-x` for vertical record view or `--json`/`--tsv` for full output. Run `askgit --help` for a compact cheat sheet or `askgit schema --json` for full column types and descriptions.
+Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt, `askgit schema [name]` to inspect a table or function, or `askgit --help` for a quick cheat sheet.
 
 ## Using `askgit` with coding agents
 
