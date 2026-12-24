@@ -1,8 +1,8 @@
 use crate::{
-    changes::{Changes, Diff},
+    changes::{Changes, Diff, SearchDiffs},
     commits::{Commits, Parents},
     git::History,
-    inspect::{Blame, ReadFile},
+    inspect::{Blame, Grep, ReadFile},
     snapshot::{Files, Refs, Tags},
     table::{Scan, Schema},
 };
@@ -52,7 +52,13 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
         Parents::SCHEMA,
         Tags::SCHEMA,
     ];
-    let all_functions = [Diff::SCHEMA, Blame::SCHEMA, ReadFile::SCHEMA];
+    let all_functions = [
+        Diff::SCHEMA,
+        Blame::SCHEMA,
+        ReadFile::SCHEMA,
+        Grep::SCHEMA,
+        SearchDiffs::SCHEMA,
+    ];
     let (tables, functions): (Vec<&Schema>, Vec<&Schema>) = if let Some(raw) = filter {
         let target = raw.trim_end_matches("()");
         let matched_tables: Vec<_> = all_tables

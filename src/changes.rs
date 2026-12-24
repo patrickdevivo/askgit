@@ -520,6 +520,113 @@ impl Scan for Diff {
     }
 }
 
+pub struct SearchDiffsArgs {
+    pattern: String,
+    regex: bool,
+    ignore_case: bool,
+}
+
+pub struct SearchDiffs {
+    columns: Vec<Field>,
+    log: Option<GitStream>,
+    parser: Parser,
+    offset: i64,
+}
+
+impl Scan for SearchDiffs {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "search_diffs",
+        signature: Some("search_diffs(pattern, regex := false, ignore_case := false)"),
+        key: &["commit_hash", "path"],
+        columns: COLUMNS,
+        scope: "Non-merge commit path changes in --rev whose diff matches pattern (-S fixed string, or -G regex when regex := true). Requires full history.",
+    };
+    type Args = SearchDiffsArgs;
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
+            LogicalTypeId::Bigint.into(),
+        ])
+    }
+
+    fn bind(info: &BindInfo, _: &History) -> Result<Self::Args> {
+        let pattern = info.get_parameter(0).to_string();
+        ensure!(
+            !pattern.is_empty() && !pattern.contains('\0'),
+            "expected a non-empty search pattern"
+        );
+        let regex = info.get_parameter(1).to_int64() != 0;
+        let ignore_case = info.get_parameter(2).to_int64() != 0;
+        Ok(SearchDiffsArgs {
+            pattern,
+            regex,
+            ignore_case,
+        })
+    }
+
+    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
+        history.check_complete()?;
+        let columns = ids
+            .into_iter()
+            .map(|id| {
+                if id == u64::MAX {
+                    Ok(Field::RowId)
+                } else {
+                    FIELDS
+                        .get(id as usize)
+                        .copied()
+                        .context("invalid search_diffs projection")
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let plan = Plan::for_fields(&columns);
+        let pickaxe = if args.regex {
+            format!("-G{}", args.pattern)
+        } else {
+            format!("-S{}", args.pattern)
+        };
+        let mut flags: Vec<&str> = plan.flags();
+        if args.ignore_case {
+            flags.push("--regexp-ignore-case");
+        }
+        flags.push(&pickaxe);
+        let log = history.scan("%x00%H %P", &flags)?;
+        Ok(Self {
+            columns,
+            log,
+            parser: Parser {
+                plan,
+                ..Parser::default()
+            },
+            offset: 0,
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        let Some(log) = &mut self.log else {
+            return Ok(0);
+        };
+        for row in 0..limit {
+            if !self.parser.next(log)? {
+                return Ok(row);
+            }
+            write_change_row(
+                &self.columns,
+                vectors,
+                row,
+                &self.parser.commit,
+                &self.parser.parent,
+                &self.parser.scratch,
+                self.offset,
+            );
+            self.offset += 1;
+        }
+        Ok(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

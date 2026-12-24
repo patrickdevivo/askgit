@@ -38,6 +38,8 @@ Table functions:
   diff(base, head) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
   blame(path, rev := NULL) -> (line_no, commit_hash, original_line_no, original_path, line)
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
+  grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) -> (path, line_no, line)
+  search_diffs(pattern, regex := false, ignore_case := false) -> (commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions)
 
 Examples:
   askgit schema commits
@@ -59,6 +61,20 @@ CREATE MACRO blame(path, rev := NULL) AS TABLE
   SELECT * FROM git_blame(coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''));
 CREATE MACRO read_file(path, rev := NULL, max_bytes := 1048576) AS TABLE
   SELECT * FROM git_read_file(coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''), coalesce(max_bytes::BIGINT, 1048576));
+CREATE MACRO grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) AS TABLE
+  SELECT * FROM git_grep(
+    coalesce(pattern::VARCHAR, ''),
+    coalesce(rev::VARCHAR, ''),
+    coalesce(pathspec::VARCHAR, ''),
+    CASE WHEN coalesce(fixed::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END,
+    CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
+CREATE MACRO search_diffs(pattern, regex := false, ignore_case := false) AS TABLE
+  SELECT * FROM git_search_diffs(
+    coalesce(pattern::VARCHAR, ''),
+    CASE WHEN coalesce(regex::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END,
+    CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
 SET temp_directory='';
 SET enable_external_access=false;
 SET lock_configuration=true;";
@@ -223,8 +239,10 @@ fn open_db(history: &History) -> Result<Connection> {
     table::register::<snapshot::Refs>(&db, history)?;
     table::register::<snapshot::Tags>(&db, history)?;
     table::register::<changes::Diff>(&db, history)?;
+    table::register::<changes::SearchDiffs>(&db, history)?;
     table::register::<inspect::Blame>(&db, history)?;
     table::register::<inspect::ReadFile>(&db, history)?;
+    table::register::<inspect::Grep>(&db, history)?;
     db.execute_batch(SETUP_SQL)?;
     Ok(db)
 }

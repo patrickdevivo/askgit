@@ -17,7 +17,8 @@ Run `askgit --help` for the compact table and column cheat sheet (all 6 tables a
 - Prefer `--tsv` or `--jsonl` to minimize output tokens; use `--json` when you need the pinned revision and column type metadata.
 - Pass `-f query.sql` or `-` (stdin) for multi-CTE queries instead of complex shell quoting.
 - Select only the columns you need—projection pushdown skips expensive Git work:
-  - `changes` / `diff`: omit `additions` and `deletions` unless line counts matter; omit `status`/`*_hash`/`*_mode` for fastest `--name-only` scans.
+  - `changes` / `diff` / `search_diffs`: omit `additions` and `deletions` unless line counts matter; omit `status`/`*_hash`/`*_mode` for fastest `--name-only` scans.
+  - `grep` / `search_diffs`: prefer these over scanning all commit messages or reading files one by one when searching code at a revision or finding commits that touched a symbol.
   - `read_file`: omit `content` to check `size`/`object_hash` without reading blob contents.
   - `commits`: avoid `message` when `subject` or metadata suffices.
 

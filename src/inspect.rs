@@ -399,6 +399,164 @@ impl Scan for ReadFile {
     }
 }
 
+pub struct GrepArgs {
+    pattern: String,
+    rev: Option<String>,
+    pathspec: Option<String>,
+    fixed: bool,
+    ignore_case: bool,
+}
+
+pub struct Grep {
+    ids: Vec<u64>,
+    stream: Option<GitStream>,
+    prefix: String,
+    path_buf: String,
+    offset: i64,
+}
+
+impl Scan for Grep {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "grep",
+        signature: Some(
+            "grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false)",
+        ),
+        key: &["path", "line_no"],
+        scope: "One row per matching text line in tracked files at rev (defaulting to the pinned tip). Skips binary files.",
+        columns: &[
+            Column {
+                name: "path",
+                ty: Type::Text,
+                nullable: false,
+                description: "Exact repository-relative path",
+            },
+            Column {
+                name: "line_no",
+                ty: Type::Integer,
+                nullable: false,
+                description: "1-based matching line number",
+            },
+            Column {
+                name: "line",
+                ty: Type::Text,
+                nullable: false,
+                description: "Matching line text without trailing LF",
+            },
+        ],
+    };
+    type Args = GrepArgs;
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
+            LogicalTypeId::Bigint.into(),
+        ])
+    }
+
+    fn bind(info: &BindInfo, history: &History) -> Result<Self::Args> {
+        let pattern = info.get_parameter(0).to_string();
+        ensure!(
+            !pattern.is_empty() && !pattern.contains('\0'),
+            "expected a non-empty search pattern"
+        );
+        let rev = resolve_optional_rev(&info.get_parameter(1).to_string(), history)?;
+        let raw_pathspec = info.get_parameter(2).to_string();
+        ensure!(!raw_pathspec.contains('\0'), "pathspec contains a NUL byte");
+        let pathspec = (!raw_pathspec.is_empty()).then_some(raw_pathspec);
+        let fixed = info.get_parameter(3).to_int64() != 0;
+        let ignore_case = info.get_parameter(4).to_int64() != 0;
+        Ok(GrepArgs {
+            pattern,
+            rev,
+            pathspec,
+            fixed,
+            ignore_case,
+        })
+    }
+
+    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            ensure!(id == u64::MAX || id < 3, "invalid grep projection");
+        }
+        let (stream, prefix) = if let Some(rev) = &args.rev {
+            let root = history.work_root()?;
+            let mut cmd = git(&root);
+            cmd.args([
+                "-c",
+                "core.quotePath=false",
+                "grep",
+                "--no-color",
+                "--full-name",
+                "-n",
+                "-I",
+                "-z",
+            ]);
+            if args.fixed {
+                cmd.arg("-F");
+            } else {
+                cmd.arg("-E");
+            }
+            if args.ignore_case {
+                cmd.arg("-i");
+            }
+            cmd.args(["-e", &args.pattern, rev, "--"]);
+            if let Some(spec) = &args.pathspec {
+                cmd.arg(spec);
+            }
+            (
+                Some(GitStream::start(&mut cmd, "grep", 0)?.allow_exit_code_one()),
+                format!("{rev}:"),
+            )
+        } else {
+            (None, String::new())
+        };
+        Ok(Self {
+            ids,
+            stream,
+            prefix,
+            path_buf: String::new(),
+            offset: 0,
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        let Some(stream) = &mut self.stream else {
+            return Ok(0);
+        };
+        for row in 0..limit {
+            let Some(raw_path) = stream.next_field_delim(0)? else {
+                return Ok(row);
+            };
+            let path = raw_path
+                .strip_prefix(&self.prefix)
+                .context("unexpected git grep path prefix")?;
+            path.clone_into(&mut self.path_buf);
+            let line_no: i32 = stream
+                .next_field_delim(0)?
+                .context("missing git grep line number")?
+                .parse()
+                .context("invalid git grep line number")?;
+            let line = stream
+                .next_field_delim(b'\n')?
+                .context("missing git grep line text")?;
+            for (&id, v) in self.ids.iter().zip(&mut *vectors) {
+                match id {
+                    0 => v.insert(row, self.path_buf.as_str()),
+                    1 => v.as_mut_slice::<i32>()[row] = line_no,
+                    2 => v.insert(row, line),
+                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    _ => bail!("invalid grep projection"),
+                }
+            }
+            self.offset += 1;
+        }
+        Ok(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

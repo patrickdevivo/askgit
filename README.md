@@ -39,6 +39,8 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 | `diff(base, head)` | Net file changes and line counts between any two revisions, including merges |
 | `blame(path, [rev])` | Line-by-line authorship for any tracked file at any revision |
 | `read_file(path, [rev])` | Contents and byte size of any tracked UTF-8 file at any revision |
+| `grep(pattern, [rev], [pathspec])` | Search tracked text files at any revision (regex or fixed string) |
+| `search_diffs(pattern, [regex])` | Find commits and paths whose diff added, removed, or changed `pattern` (`-S`/`-G`) |
 
 Run `askgit schema` (or `askgit schema --json`) for the full column list, or see [SCHEMA.md](SCHEMA.md) for exact types, semantics, and limits.
 
@@ -136,6 +138,21 @@ SELECT path,
        json_extract_string(content, '$.name') AS name,
        content->>'$.version' AS version
 FROM read_file('package.json', 'HEAD~10');
+```
+
+### Search tracked code or historical diffs
+
+```sql
+-- Find TODOs in src/ at HEAD
+SELECT path, line_no, line
+FROM grep('TODO|FIXME', pathspec := 'src/', ignore_case := true)
+ORDER BY path, line_no;
+
+-- Find commits that introduced or removed a symbol
+SELECT s.commit_hash, c.committed_at, c.author_name, s.path, s.status, c.subject
+FROM search_diffs('SETUP_SQL') s
+JOIN commits c USING (commit_hash)
+ORDER BY c.committed_at DESC;
 ```
 
 ### Run saved queries or pipe from stdin

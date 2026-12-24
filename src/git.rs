@@ -206,6 +206,7 @@ pub struct GitStream {
     finished: bool,
     name: &'static str,
     delimiter: u8,
+    allow_exit_one: bool,
 }
 
 impl GitStream {
@@ -239,16 +240,26 @@ impl GitStream {
             finished: false,
             name,
             delimiter,
+            allow_exit_one: false,
         })
+    }
+
+    pub fn allow_exit_code_one(mut self) -> Self {
+        self.allow_exit_one = true;
+        self
     }
 
     // A reusable field buffer handles multiline messages and fields crossing pipe reads.
     pub fn next_field(&mut self) -> Result<Option<&str>> {
+        self.next_field_delim(self.delimiter)
+    }
+
+    pub fn next_field_delim(&mut self, delimiter: u8) -> Result<Option<&str>> {
         if self.finished {
             return Ok(None);
         }
         self.field.clear();
-        if self.reader.read_until(self.delimiter, &mut self.field)? == 0 {
+        if self.reader.read_until(delimiter, &mut self.field)? == 0 {
             let status = self.child.wait()?;
             self.finished = true;
             let err = self
@@ -256,7 +267,8 @@ impl GitStream {
                 .take()
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
-            if !status.success() {
+            let ok = status.success() || (self.allow_exit_one && status.code() == Some(1));
+            if !ok {
                 let detail = String::from_utf8_lossy(&err);
                 let detail = detail.trim();
                 if detail.is_empty() {
@@ -266,10 +278,7 @@ impl GitStream {
             }
             return Ok(None);
         }
-        ensure!(
-            self.field.pop() == Some(self.delimiter),
-            "truncated git field"
-        );
+        ensure!(self.field.pop() == Some(delimiter), "truncated git field");
         Ok(Some(
             std::str::from_utf8(&self.field).context("Git returned invalid UTF-8")?,
         ))

@@ -132,6 +132,30 @@ One row for a single tracked UTF-8 blob at `rev` (defaulting to the pinned tip o
 | size | BIGINT | Exact blob size in bytes |
 | content | VARCHAR | UTF-8 blob contents |
 
+### grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false)
+
+One row per matching line across tracked text files at `rev` (defaulting to the pinned tip of `--rev`). Uses extended regex (`git grep -E`) by default, or literal string matching when `fixed := true`. Skips binary files (`-I`). Optionally scopes matches to `pathspec` (relative to repository root). Returns zero rows on unborn HEAD when `rev` is omitted or when no lines match.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path |
+| line_no | INTEGER | 1-based matching line number |
+| line | VARCHAR | Matching line text without trailing LF |
+
+### search_diffs(pattern, regex := false, ignore_case := false)
+
+Non-merge commit path changes in `--rev` whose diff matches `pattern` (`git log -S` fixed string pickaxe by default, or `git log -G` regex when `regex := true`). Uses the same columns and projection pushdown as `changes`, and rejects shallow clones.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| commit_hash | VARCHAR | Full child commit ID |
+| parent_hash | VARCHAR | Full parent commit ID, NULL at a root |
+| path | VARCHAR | Exact repository-relative UTF-8 path |
+| status | VARCHAR | `A` addition, `M` edit or mode change, `D` deletion, `T` type change |
+| old_hash, new_hash | VARCHAR | Full object IDs, NULL on the absent side |
+| old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
+| additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
+
 ## Machine output
 
 - `--json` emits a single object with version 1, the canonical directory supplied as repo, resolved revision or null, columns with Arrow type descriptions, and rows keyed by result name. Alias expressions explicitly. Nulls, booleans and ordinary numbers are JSON primitives. Timestamps are ISO 8601 with a Z suffix. Exact decimals, oversized integers and complex values can be strings.
