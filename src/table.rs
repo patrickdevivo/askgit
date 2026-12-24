@@ -14,6 +14,7 @@ pub enum Type {
     Integer,
     Bigint,
     Timestamp,
+    Boolean,
 }
 impl Type {
     fn logical(self) -> LogicalTypeId {
@@ -22,6 +23,7 @@ impl Type {
             Type::Integer => LogicalTypeId::Integer,
             Type::Bigint => LogicalTypeId::Bigint,
             Type::Timestamp => LogicalTypeId::Timestamp,
+            Type::Boolean => LogicalTypeId::Boolean,
         }
     }
 }
@@ -40,6 +42,7 @@ impl Column {
             Type::Integer => "INTEGER",
             Type::Bigint => "BIGINT",
             Type::Timestamp => "TIMESTAMP",
+            Type::Boolean => "BOOLEAN",
         }
     }
 }

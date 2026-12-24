@@ -1,6 +1,6 @@
 # Schema
 
-Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs` and `tags` describe the local repository at scan time. `diff`, `blame` and `read_file` are parameterized table functions.
+Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs`, `tags` and `status` describe the local repository at scan time. `diff`, `diff_hunks`, `blame`, `read_file`, `grep` and `search_diffs` are parameterized table functions.
 
 ## commits
 
@@ -94,6 +94,18 @@ One row per local `refs/tags/*` entry at scan time, independent of `--rev`. Cove
 | tagged_at | TIMESTAMP | Tagger instant expressed in UTC, NULL otherwise |
 | message | VARCHAR | Full annotation message for annotated tags, NULL otherwise |
 
+## status
+
+One row per path with staged or unstaged changes (or untracked files) in the working tree relative to `HEAD`, excluding ignored files. Requires a working tree (rejected on bare repositories). Paths are relative to the repository root even when run from a subdirectory.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path (key) |
+| index_status | VARCHAR | Staged index status (`A`, `M`, `D`, `R`, `C`, `T`, `U`), NULL if unstaged or untracked |
+| worktree_status | VARCHAR | Unstaged working tree status (`M`, `D`, `T`, `U`, `?` for untracked), NULL if clean |
+| staged | BOOLEAN | `true` when `index_status` is non-NULL |
+| old_path | VARCHAR | Original path for staged renames or copies, NULL otherwise |
+
 ## Table functions
 
 `askgit schema --json` lists parameterized Git primitives under `table_functions`.
@@ -110,6 +122,19 @@ Net path changes between two resolved trees (`base` to `head`), including change
 | old_mode, new_mode | VARCHAR | Octal mode strings, NULL on the absent side |
 | additions, deletions | BIGINT | Line counts, NULL when Git reports no numeric count |
 | old_path | VARCHAR | Previous path when `renames := true` (or `--renames`) detects a rename, NULL otherwise |
+
+### diff_hunks(base, head, path := NULL, renames := false)
+
+Added and deleted lines between two resolved trees (`base` to `head`), optionally filtered to a repository-relative `path` (pathspec). Skips binary files and context lines (`-U0`). When `renames := true` (or `--renames`), renamed files emit only their changed lines under the destination path instead of full deletion and addition.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path |
+| old_line_no | INTEGER | 1-based line number in `base`, NULL for added lines |
+| new_line_no | INTEGER | 1-based line number in `head`, NULL for deleted lines |
+| kind | VARCHAR | `'+'` for added line, `'-'` for deleted line |
+| hunk_header | VARCHAR | Unified diff hunk header (`@@ -a,b +c,d @@`) |
+| line | VARCHAR | Changed line text without leading `+/-` or trailing LF |
 
 ### blame(path, rev := NULL)
 
@@ -170,4 +195,4 @@ Prefer scalar result columns. Results are never silently truncated. Bound large 
 
 ## Potential future additions
 
-Potential additions include hunk/patch line views, byte budgets, and streaming result delivery. A file listing should never implicitly read blob contents.
+Potential additions include byte budgets and truly streaming result delivery. A file listing should never implicitly read blob contents.

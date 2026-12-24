@@ -33,9 +33,11 @@ Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
   files(path, object_hash, object_type, mode)
   refs(ref_name, object_hash, object_type, commit_hash)
   tags(tag_name, tag_hash, target_hash, target_type, tagger_name, tagger_email, tagged_at, message)
+  status(path, index_status, worktree_status, staged, old_path)
 
 Table functions:
   diff(base, head, renames := false) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
+  diff_hunks(base, head, path := NULL, renames := false) -> (path, old_line_no, new_line_no, kind, hunk_header, line)
   blame(path, rev := NULL) -> (line_no, commit_hash, original_line_no, original_path, line)
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
   grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) -> (path, line_no, line)
@@ -55,10 +57,18 @@ CREATE VIEW changes AS SELECT * FROM git_changes();
 CREATE VIEW files AS SELECT * FROM git_files();
 CREATE VIEW refs AS SELECT * FROM git_refs();
 CREATE VIEW tags AS SELECT * FROM git_tags();
+CREATE VIEW status AS SELECT * FROM git_status();
 CREATE MACRO diff(base, head, renames := false) AS TABLE
   SELECT * FROM git_diff(
     coalesce(base::VARCHAR, ''),
     coalesce(head::VARCHAR, ''),
+    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
+CREATE MACRO diff_hunks(base, head, path := NULL, renames := false) AS TABLE
+  SELECT * FROM git_diff_hunks(
+    coalesce(base::VARCHAR, ''),
+    coalesce(head::VARCHAR, ''),
+    coalesce(path::VARCHAR, ''),
     CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
   );
 CREATE MACRO blame(path, rev := NULL) AS TABLE
@@ -98,9 +108,12 @@ struct Cli {
     /// Local working tree or bare repository
     #[arg(short = 'r', long, default_value = ".")]
     repo: PathBuf,
-    /// A commit, branch, tag or two-dot range A..B
-    #[arg(long, default_value = "HEAD")]
-    rev: String,
+    /// A commit, branch, tag or two-dot range A..B (default: HEAD)
+    #[arg(long, conflicts_with = "all")]
+    rev: Option<String>,
+    /// Walk commits across all local branches and tags
+    #[arg(long, conflicts_with = "rev")]
+    all: bool,
     /// Canonicalize author and committer identities using .mailmap
     #[arg(long)]
     mailmap: bool,
@@ -135,7 +148,11 @@ struct Cli {
 
 impl Cli {
     fn resolve_history(&self) -> Result<History> {
-        let mut history = History::resolve(self.repo.clone(), &self.rev)?;
+        let mut history = if self.all {
+            History::resolve_all(self.repo.clone())?
+        } else {
+            History::resolve(self.repo.clone(), self.rev.as_deref().unwrap_or("HEAD"))?
+        };
         history.mailmap = self.mailmap;
         history.renames = self.renames;
         Ok(history)
@@ -255,7 +272,9 @@ fn open_db(history: &History) -> Result<Connection> {
     table::register::<snapshot::Files>(&db, history)?;
     table::register::<snapshot::Refs>(&db, history)?;
     table::register::<snapshot::Tags>(&db, history)?;
+    table::register::<snapshot::Status>(&db, history)?;
     table::register::<changes::Diff>(&db, history)?;
+    table::register::<changes::DiffHunks>(&db, history)?;
     table::register::<changes::SearchDiffs>(&db, history)?;
     table::register::<inspect::Blame>(&db, history)?;
     table::register::<inspect::ReadFile>(&db, history)?;

@@ -27,6 +27,7 @@ const STDERR_CAP: usize = 8192;
 pub struct History {
     pub repo: PathBuf,
     pub revision: Option<String>,
+    pub all_refs: bool,
     pub mailmap: bool,
     pub renames: bool,
 }
@@ -108,9 +109,16 @@ impl History {
         Ok(Self {
             repo,
             revision,
+            all_refs: false,
             mailmap: false,
             renames: false,
         })
+    }
+
+    pub fn resolve_all(repo: PathBuf) -> Result<Self> {
+        let mut history = Self::resolve(repo, "HEAD")?;
+        history.all_refs = true;
+        Ok(history)
     }
 
     pub fn check_complete(&self) -> Result<()> {
@@ -129,9 +137,9 @@ impl History {
     }
 
     pub fn scan(&self, format: &str, options: &[&str]) -> Result<Option<GitStream>> {
-        let Some(revision) = &self.revision else {
+        if !self.all_refs && self.revision.is_none() {
             return Ok(None);
-        };
+        }
         let mut cmd = git(&self.repo);
         cmd.args([
             "log",
@@ -143,8 +151,12 @@ impl History {
             "-z",
         ])
         .args(options)
-        .arg(format!("--format={format}"))
-        .args([revision.as_str(), "--"]);
+        .arg(format!("--format={format}"));
+        if self.all_refs {
+            cmd.args(["--all", "--"]);
+        } else if let Some(revision) = &self.revision {
+            cmd.args([revision.as_str(), "--"]);
+        }
         Ok(Some(GitStream::start(&mut cmd, "log", 0)?))
     }
 
@@ -160,12 +172,16 @@ impl History {
         resolve_object(&self.repo, rev, "tree")
     }
 
-    pub fn work_root(&self) -> Result<PathBuf> {
+    pub fn is_bare(&self) -> Result<bool> {
         let bare = git(&self.repo)
             .args(["rev-parse", "--is-bare-repository"])
             .output()?;
         ensure!(bare.status.success(), "could not inspect repository layout");
-        if bare.stdout == b"true\n" {
+        Ok(bare.stdout == b"true\n")
+    }
+
+    pub fn work_root(&self) -> Result<PathBuf> {
+        if self.is_bare()? {
             return Ok(self.repo.clone());
         }
         let top = git(&self.repo)

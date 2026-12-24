@@ -9,7 +9,7 @@ Use `askgit` when a Git question needs grouping, joining, window functions, rege
 
 ## Discover the schema
 
-Run `askgit --help` for the compact table and column cheat sheet (all 6 tables and 5 table functions in one call), `askgit schema <name>` for a single relation, or `askgit schema --json` for full column types and descriptions.
+Run `askgit --help` for the compact table and column cheat sheet (all 7 tables and 6 table functions in one call), `askgit schema <name>` for a single relation, or `askgit schema --json` for full column types and descriptions.
 
 ## Core workflow
 
@@ -18,13 +18,13 @@ Run `askgit --help` for the compact table and column cheat sheet (all 6 tables a
 - Pass `-f query.sql` or `-` (stdin) for multi-CTE queries instead of complex shell quoting.
 - Select only the columns you need—projection pushdown skips expensive Git work:
   - `changes` / `diff` / `search_diffs`: omit `additions` and `deletions` unless line counts matter; omit `status`/`*_hash`/`*_mode` for fastest `--name-only` scans.
-  - `grep` / `search_diffs`: prefer these over scanning all commit messages or reading files one by one when searching code at a revision or finding commits that touched a symbol.
+  - `grep` / `search_diffs` / `diff_hunks`: prefer these over scanning all commit messages or reading files one by one when searching code at a revision, finding commits that touched a symbol, or inspecting changed lines between two revisions.
   - `read_file`: omit `content` to check `size`/`object_hash` without reading blob contents.
   - `commits`: avoid `message` when `subject` or metadata suffices.
 
 ## Semantics to keep in mind
 
-- `commits`, `parents`, and `changes` share `--rev`. `files` reflects the committed tree at the pinned tip (`B` for `A..B`). `refs` and `tags` reflect local refs at scan time.
+- `commits`, `parents`, and `changes` share `--rev` (or `--all` across all local refs). `files` reflects the committed tree at the pinned tip (`B` for `A..B`). `refs`, `tags`, and `status` reflect live repository/working-tree state at scan time.
 - `changes` covers non-merge commits only (roots included, moves split into `D` + `A` unless `--renames` is passed) and rejects shallow clones. Use `diff(base, head, renames := true)` for net two-tree changes including merge edits and rename tracking (`old_path`).
 - Timestamps are UTC (`TIMESTAMP`). Identities are raw Git names/emails by default; pass `--mailmap` to canonicalize via `.mailmap`.
 - Check the exit code before consuming stdout; runtime errors go to stderr.

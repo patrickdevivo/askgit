@@ -935,8 +935,8 @@ fn cli_file_stdin_and_compact_formats() {
 
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
-    assert_eq!(schema["tables"].as_array().unwrap().len(), 6);
-    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 5);
+    assert_eq!(schema["tables"].as_array().unwrap().len(), 7);
+    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 6);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
     assert!(run(r, &["--csv", "schema"]).status.success());
@@ -1638,5 +1638,186 @@ fn opt_in_renames_and_mailmap_flags() {
             "additions": 1,
             "deletions": 0
         }])
+    );
+}
+
+#[test]
+fn status_view_and_all_refs_flag() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join("keep.txt"), "base\n").unwrap();
+    fs::write(r.join("orig.txt"), "move me\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "main1"]);
+
+    // Create an unmerged side branch to verify --all.
+    git(r, &["checkout", "-q", "-b", "side"]);
+    fs::write(r.join("side.txt"), "side\n").unwrap();
+    git(r, &["add", "side.txt"]);
+    git(r, &["commit", "-m", "side1"]);
+    git(r, &["checkout", "-q", "main"]);
+
+    assert_eq!(
+        query(r, &["select count(*) as n from commits"])["rows"][0]["n"],
+        1
+    );
+    assert_eq!(
+        query(r, &["--all", "select count(*) as n from commits"])["rows"][0]["n"],
+        2
+    );
+    assert!(
+        !run(r, &["--all", "--rev", "HEAD", "select 1"])
+            .status
+            .success()
+    );
+
+    // Dirty the working tree and index in several ways.
+    fs::write(r.join("keep.txt"), "changed\n").unwrap();
+    git(r, &["mv", "orig.txt", "renamed.txt"]);
+    fs::write(r.join("staged.txt"), "new\n").unwrap();
+    git(r, &["add", "staged.txt"]);
+    fs::write(r.join("sub/untracked.txt"), "hi\n").unwrap();
+
+    let status_sql = "select path, index_status, worktree_status, staged, old_path \
+                      from status order by path";
+    let st = query(r, &[status_sql]);
+    assert_eq!(
+        st["rows"],
+        json!([
+            {"path": "keep.txt", "index_status": null, "worktree_status": "M", "staged": false, "old_path": null},
+            {"path": "renamed.txt", "index_status": "R", "worktree_status": null, "staged": true, "old_path": "orig.txt"},
+            {"path": "staged.txt", "index_status": "A", "worktree_status": null, "staged": true, "old_path": null},
+            {"path": "sub/untracked.txt", "index_status": null, "worktree_status": "?", "staged": false, "old_path": null}
+        ])
+    );
+
+    // Running from a subdirectory still emits repo-root-relative paths.
+    let sub_st = query(
+        &r.join("sub"),
+        &["select path from status where staged order by path"],
+    );
+    assert_eq!(
+        sub_st["rows"],
+        json!([{"path": "renamed.txt"}, {"path": "staged.txt"}])
+    );
+
+    // Bare repositories reject status clearly.
+    let bare = tempfile::tempdir().unwrap();
+    git(
+        r,
+        &["clone", "--bare", "-q", ".", bare.path().to_str().unwrap()],
+    );
+    let bare_err = run(bare.path(), &["--json", "select * from status"]);
+    assert!(!bare_err.status.success());
+    let err: Value = serde_json::from_slice(&bare_err.stderr).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("working tree"));
+}
+
+#[test]
+fn diff_hunks_tracks_line_numbers_filters_and_edge_cases() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    fs::create_dir(r.join("sub")).unwrap();
+    fs::write(r.join("edit.txt"), "one\ntwo\nthree\n").unwrap();
+    fs::write(r.join("remove.txt"), "gone1\ngone2\n").unwrap();
+    fs::write(r.join("has space.txt"), "before\n").unwrap();
+    fs::write(r.join("bin.dat"), [0u8, 1, 2, 255]).unwrap();
+    fs::write(r.join("orig.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "base"]);
+
+    // Hostile diff prefix config must not break hunk path parsing.
+    git(r, &["config", "diff.noprefix", "true"]);
+    git(r, &["config", "diff.mnemonicPrefix", "true"]);
+
+    // Include literal diff-like lines in content to ensure hunk line counters prevent misparsing.
+    fs::write(
+        r.join("edit.txt"),
+        "one\ntwo-edited\ndiff --git a/fake b/fake\n@@ -1 +1 @@\nthree\n",
+    )
+    .unwrap();
+    git(r, &["rm", "-q", "remove.txt"]);
+    fs::write(r.join("has space.txt"), "after\n").unwrap();
+    fs::write(r.join("bin.dat"), [0u8, 9, 8, 255]).unwrap();
+    git(r, &["mv", "orig.txt", "moved.txt"]);
+    fs::write(r.join("moved.txt"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "head"]);
+
+    // Filter to edit.txt from a subdirectory to verify repo-root path resolution and exact line numbers.
+    let edit_sql = "select path, old_line_no, new_line_no, kind, line \
+                    from diff_hunks('HEAD~1', 'HEAD', path := 'edit.txt') \
+                    order by coalesce(old_line_no, new_line_no), kind desc";
+    let edit_rows = query(&r.join("sub"), &[edit_sql]);
+    assert_eq!(
+        edit_rows["rows"],
+        json!([
+            {"path": "edit.txt", "old_line_no": 2, "new_line_no": null, "kind": "-", "line": "two"},
+            {"path": "edit.txt", "old_line_no": null, "new_line_no": 2, "kind": "+", "line": "two-edited"},
+            {"path": "edit.txt", "old_line_no": null, "new_line_no": 3, "kind": "+", "line": "diff --git a/fake b/fake"},
+            {"path": "edit.txt", "old_line_no": null, "new_line_no": 4, "kind": "+", "line": "@@ -1 +1 @@"}
+        ])
+    );
+
+    // Deleted file uses old path and old_line_no; space path strips trailing tab; binary file is skipped.
+    let del_sql = "select path, old_line_no, new_line_no, kind, line \
+                   from diff_hunks('HEAD~1', 'HEAD', path := 'remove.txt') \
+                   order by old_line_no";
+    assert_eq!(
+        query(r, &[del_sql])["rows"],
+        json!([
+            {"path": "remove.txt", "old_line_no": 1, "new_line_no": null, "kind": "-", "line": "gone1"},
+            {"path": "remove.txt", "old_line_no": 2, "new_line_no": null, "kind": "-", "line": "gone2"}
+        ])
+    );
+
+    let space_sql = "select path, kind, line \
+                     from diff_hunks('HEAD~1', 'HEAD', path := 'has space.txt') \
+                     order by kind";
+    assert_eq!(
+        query(r, &[space_sql])["rows"],
+        json!([
+            {"path": "has space.txt", "kind": "+", "line": "after"},
+            {"path": "has space.txt", "kind": "-", "line": "before"}
+        ])
+    );
+
+    assert_eq!(
+        query(
+            r,
+            &["select count(*) as n from diff_hunks('HEAD~1', 'HEAD') where path = 'bin.dat'"]
+        )["rows"][0]["n"],
+        0
+    );
+
+    // renames := true tracks moved.txt with only the single added line instead of full D+A.
+    let rename_sql = "select path, old_line_no, new_line_no, kind, hunk_header, line \
+                      from diff_hunks('HEAD~1', 'HEAD', renames := true) \
+                      where path = 'moved.txt'";
+    let renamed = query(r, &[rename_sql]);
+    let rows = renamed["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["path"], "moved.txt");
+    assert!(rows[0]["old_line_no"].is_null());
+    assert_eq!(rows[0]["new_line_no"], 5);
+    assert_eq!(rows[0]["kind"], "+");
+    let header = rows[0]["hunk_header"].as_str().unwrap();
+    assert!(header.starts_with("@@ -4,0 +5 @@"));
+    assert_eq!(rows[0]["line"], "line5");
+
+    // Identical revisions return 0 rows; invalid revision errors cleanly.
+    assert_eq!(
+        query(r, &["select * from diff_hunks('HEAD', 'HEAD')"])["rows"],
+        json!([])
+    );
+    assert!(
+        !run(r, &["select * from diff_hunks('missing', 'HEAD')"])
+            .status
+            .success()
     );
 }
