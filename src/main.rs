@@ -1,5 +1,6 @@
 mod changes;
 mod commits;
+mod completions;
 mod git;
 mod inspect;
 mod output;
@@ -111,7 +112,7 @@ const REPL_HELP: &str = "\
 Commands:
   .schema [name]        Show all tables/functions or one by name
   .expanded | .x        Toggle vertical record format
-  .format <fmt>         Set output format: table, expanded, json, jsonl, tsv, csv
+  .format <fmt>         Set output format: table, expanded, json, jsonl, tsv, csv, markdown
   .help                 Show this help
   .quit | .exit         Exit the REPL
 End SQL statements with ';'.";
@@ -128,6 +129,21 @@ struct Cli {
     /// Walk commits across all local branches and tags
     #[arg(long, conflicts_with = "rev")]
     all: bool,
+    /// Limit commits more recent than DATE (passed to git log --since)
+    #[arg(long, visible_alias = "after", value_name = "DATE")]
+    since: Option<String>,
+    /// Limit commits older than DATE (passed to git log --until)
+    #[arg(long, visible_alias = "before", value_name = "DATE")]
+    until: Option<String>,
+    /// Limit commits whose author matches PATTERN (passed to git log --author)
+    #[arg(long, value_name = "PATTERN")]
+    author: Option<String>,
+    /// Follow only the first parent commit upon seeing a merge commit
+    #[arg(long)]
+    first_parent: bool,
+    /// Limit history scans to commits touching PATHSPEC (repeatable)
+    #[arg(long = "path", value_name = "PATHSPEC", action = clap::ArgAction::Append)]
+    paths: Vec<String>,
     /// Canonicalize author and committer identities using .mailmap
     #[arg(long)]
     mailmap: bool,
@@ -135,19 +151,29 @@ struct Cli {
     #[arg(long)]
     renames: bool,
     /// Emit a JSON result with column metadata and full object IDs
-    #[arg(long, conflicts_with_all = ["jsonl", "tsv", "csv", "expanded"])]
+    #[arg(long, conflicts_with_all = ["jsonl", "tsv", "csv", "markdown", "expanded"])]
     json: bool,
     /// Emit one compact JSON object per row (NDJSON)
-    #[arg(long, conflicts_with_all = ["json", "tsv", "csv", "expanded"])]
+    #[arg(long, conflicts_with_all = ["json", "tsv", "csv", "markdown", "expanded"])]
     jsonl: bool,
     /// Emit tab-separated values with a header row
-    #[arg(long, conflicts_with_all = ["json", "jsonl", "csv", "expanded"])]
+    #[arg(long, conflicts_with_all = ["json", "jsonl", "csv", "markdown", "expanded"])]
     tsv: bool,
     /// Emit RFC 4180 comma-separated values with a header row
-    #[arg(long, conflicts_with_all = ["json", "jsonl", "tsv", "expanded"])]
+    #[arg(long, conflicts_with_all = ["json", "jsonl", "tsv", "markdown", "expanded"])]
     csv: bool,
+    /// Emit a GitHub-flavored Markdown pipe table
+    #[arg(
+        long,
+        visible_alias = "md",
+        conflicts_with_all = ["json", "jsonl", "tsv", "csv", "expanded"]
+    )]
+    markdown: bool,
+    /// Omit the header row in --tsv and --csv output
+    #[arg(long)]
+    no_header: bool,
     /// Emit one field per line in vertical record format
-    #[arg(short = 'x', long, conflicts_with_all = ["json", "jsonl", "tsv", "csv"])]
+    #[arg(short = 'x', long, conflicts_with_all = ["json", "jsonl", "tsv", "csv", "markdown"])]
     expanded: bool,
     /// Abort the query if it runs longer than this many seconds
     #[arg(long, value_name = "SECONDS")]
@@ -155,7 +181,7 @@ struct Cli {
     /// Read the SQL query from a file, or "-" for stdin
     #[arg(short = 'f', long, value_name = "PATH", conflicts_with = "args")]
     file: Option<PathBuf>,
-    /// SQL query, "-" for stdin, "schema [name]", "version", or "repl"
+    /// SQL query, "-" for stdin, "schema [name]", "completions <shell>", "version", or "repl"
     #[arg(value_name = "SQL", num_args = 0..=2)]
     args: Vec<String>,
 }
@@ -169,6 +195,11 @@ impl Cli {
         };
         history.mailmap = self.mailmap;
         history.renames = self.renames;
+        history.since = self.since.clone();
+        history.until = self.until.clone();
+        history.author = self.author.clone();
+        history.first_parent = self.first_parent;
+        history.paths = self.paths.clone();
         Ok(history)
     }
 
@@ -181,6 +212,8 @@ impl Cli {
             Format::Tsv
         } else if self.csv {
             Format::Csv
+        } else if self.markdown {
+            Format::Markdown
         } else if self.expanded {
             Format::Expanded
         } else {
@@ -306,6 +339,7 @@ fn run_query(
     history: &History,
     sql: &str,
     format: Format,
+    no_header: bool,
     timeout: Option<f64>,
     out: &mut impl Write,
 ) -> Result<()> {
@@ -323,7 +357,7 @@ fn run_query(
         }
     };
     drop(timer);
-    output::render(out, result, history, format)?;
+    output::render(out, result, history, format, no_header)?;
     Ok(())
 }
 
@@ -335,7 +369,10 @@ fn parse_format(name: &str) -> Result<Format> {
         "jsonl" => Ok(Format::Jsonl),
         "tsv" => Ok(Format::Tsv),
         "csv" => Ok(Format::Csv),
-        _ => bail!("unknown format {name:?} (expected table, expanded, json, jsonl, tsv, csv)"),
+        "markdown" | "md" => Ok(Format::Markdown),
+        _ => bail!(
+            "unknown format {name:?} (expected table, expanded, json, jsonl, tsv, csv, markdown)"
+        ),
     }
 }
 
@@ -376,7 +413,9 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
             if !buf.trim().is_empty() {
-                if let Err(err) = run_query(&db, &history, &buf, format, cli.timeout, out) {
+                if let Err(err) =
+                    run_query(&db, &history, &buf, format, cli.no_header, cli.timeout, out)
+                {
                     eprintln!("askgit: {}", format_error(&err));
                 }
                 out.flush()?;
@@ -399,7 +438,7 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
                     "help" | "h" => writeln!(out, "{REPL_HELP}")?,
                     "schema" => {
                         let filter = parts.next();
-                        if let Err(err) = output::schema(out, format, filter) {
+                        if let Err(err) = output::schema(out, format, filter, cli.no_header) {
                             eprintln!("askgit: {}", format_error(&err));
                         }
                     }
@@ -425,7 +464,9 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
                             Err(err) => eprintln!("askgit: {}", format_error(&err)),
                         },
                         None => {
-                            eprintln!("askgit: usage: .format <table|expanded|json|jsonl|tsv|csv>")
+                            eprintln!(
+                                "askgit: usage: .format <table|expanded|json|jsonl|tsv|csv|markdown>"
+                            )
                         }
                     },
                     other => eprintln!("askgit: unknown command .{other} (try .help)"),
@@ -437,7 +478,9 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
 
         buf.push_str(&line);
         if trimmed.ends_with(';') {
-            if let Err(err) = run_query(&db, &history, &buf, format, cli.timeout, out) {
+            if let Err(err) =
+                run_query(&db, &history, &buf, format, cli.no_header, cli.timeout, out)
+            {
                 eprintln!("askgit: {}", format_error(&err));
             }
             out.flush()?;
@@ -461,22 +504,44 @@ fn run(cli: &Cli) -> Result<()> {
                     );
                 }
             }
-            [cmd] if cmd == "schema" => output::schema(&mut out, format, None)?,
-            [cmd, name] if cmd == "schema" => output::schema(&mut out, format, Some(name))?,
-            [cmd] if cmd == "version" => output::version(&mut out, format)?,
+            [cmd] if cmd == "schema" => output::schema(&mut out, format, None, cli.no_header)?,
+            [cmd, name] if cmd == "schema" => {
+                output::schema(&mut out, format, Some(name), cli.no_header)?
+            }
+            [cmd] if cmd == "version" => output::version(&mut out, format, cli.no_header)?,
+            [cmd] if cmd == "completions" => {
+                bail!("missing shell name (usage: askgit completions <bash|zsh|fish>)")
+            }
+            [cmd, shell] if cmd == "completions" => completions::write(&mut out, shell)?,
             [cmd] if cmd == "repl" => run_repl(cli, &mut out)?,
             _ => {
                 let sql = cli.load_sql()?;
                 let history = cli.resolve_history()?;
                 let db = open_db(&history)?;
-                run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
+                run_query(
+                    &db,
+                    &history,
+                    &sql,
+                    format,
+                    cli.no_header,
+                    cli.timeout,
+                    &mut out,
+                )?;
             }
         }
     } else {
         let sql = cli.load_sql()?;
         let history = cli.resolve_history()?;
         let db = open_db(&history)?;
-        run_query(&db, &history, &sql, format, cli.timeout, &mut out)?;
+        run_query(
+            &db,
+            &history,
+            &sql,
+            format,
+            cli.no_header,
+            cli.timeout,
+            &mut out,
+        )?;
     }
     out.flush()?;
     Ok(())

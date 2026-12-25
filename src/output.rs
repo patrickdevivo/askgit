@@ -31,19 +31,33 @@ pub enum Format {
     Jsonl,
     Tsv,
     Csv,
+    Markdown,
 }
 
-pub fn version(out: &mut impl Write, format: Format) -> Result<()> {
+pub fn version(out: &mut impl Write, format: Format, no_header: bool) -> Result<()> {
     let v = env!("CARGO_PKG_VERSION");
     match format {
         Format::Json | Format::Jsonl => writeln!(out, "{}", json!({"version": v}))?,
-        Format::Tsv | Format::Csv => writeln!(out, "version\n{v}")?,
+        Format::Tsv | Format::Csv => {
+            if !no_header {
+                writeln!(out, "version")?;
+            }
+            writeln!(out, "{v}")?;
+        }
+        Format::Markdown => {
+            writeln!(out, "| version |\n| --- |\n| {v} |")?;
+        }
         Format::Table | Format::Expanded => writeln!(out, "askgit {v}")?,
     }
     Ok(())
 }
 
-pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Result<()> {
+pub fn schema(
+    out: &mut impl Write,
+    format: Format,
+    filter: Option<&str>,
+    no_header: bool,
+) -> Result<()> {
     let all_tables = [
         Commits::SCHEMA,
         Changes::SCHEMA,
@@ -111,7 +125,9 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
             }
         }
         Format::Tsv => {
-            writeln!(out, "kind\trelation\tcolumn\ttype\tnullable\tdescription")?;
+            if !no_header {
+                writeln!(out, "kind\trelation\tcolumn\ttype\tnullable\tdescription")?;
+            }
             for (kind, list) in [
                 ("table", tables.as_slice()),
                 ("table_function", functions.as_slice()),
@@ -131,7 +147,9 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
             }
         }
         Format::Csv => {
-            writeln!(out, "kind,relation,column,type,nullable,description")?;
+            if !no_header {
+                writeln!(out, "kind,relation,column,type,nullable,description")?;
+            }
             for (kind, list) in [
                 ("table", tables.as_slice()),
                 ("table_function", functions.as_slice()),
@@ -146,6 +164,30 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
                         write!(out, ",{},{},", c.sql_type(), c.nullable)?;
                         write_csv_escaped(out, c.description)?;
                         writeln!(out)?;
+                    }
+                }
+            }
+        }
+        Format::Markdown => {
+            writeln!(
+                out,
+                "| kind | relation | column | type | nullable | description |"
+            )?;
+            writeln!(out, "| --- | --- | --- | --- | --- | --- |")?;
+            for (kind, list) in [
+                ("table", tables.as_slice()),
+                ("table_function", functions.as_slice()),
+            ] {
+                for s in list {
+                    let relation = s.signature.unwrap_or(s.name);
+                    for c in s.columns {
+                        write!(out, "| {kind} | ")?;
+                        write_markdown_escaped(out, relation)?;
+                        write!(out, " | ")?;
+                        write_markdown_escaped(out, c.name)?;
+                        write!(out, " | {} | {} | ", c.sql_type(), c.nullable)?;
+                        write_markdown_escaped(out, c.description)?;
+                        writeln!(out, " |")?;
                     }
                 }
             }
@@ -753,6 +795,32 @@ fn write_csv_escaped(out: &mut impl Write, s: &str) -> Result<()> {
     Ok(())
 }
 
+fn write_markdown_escaped(out: &mut impl Write, s: &str) -> Result<()> {
+    let clean = visible_multiline(s);
+    for c in clean.chars() {
+        match c {
+            '|' => out.write_all(b"\\|")?,
+            '\n' => out.write_all(b"<br>")?,
+            _ => write!(out, "{c}")?,
+        }
+    }
+    Ok(())
+}
+
+fn write_markdown_cell(out: &mut impl Write, col: &dyn Array, row: usize) -> Result<()> {
+    if col.is_null(row) {
+        return Ok(());
+    }
+    match value(col, row)? {
+        Value::Null => Ok(()),
+        Value::String(s) => write_markdown_escaped(out, &s),
+        v => {
+            write!(out, "{v}")?;
+            Ok(())
+        }
+    }
+}
+
 fn write_timestamp(out: &mut impl Write, ts: &TimestampMicrosecondArray, row: usize) -> Result<()> {
     let dt = ts
         .value_as_datetime(row)
@@ -895,6 +963,7 @@ pub fn render(
     result: Arrow<'_>,
     history: &History,
     format: Format,
+    no_header: bool,
 ) -> Result<()> {
     let schema = result.get_schema();
     let fields = schema.fields();
@@ -941,20 +1010,37 @@ pub fn render(
         }
         Format::Jsonl | Format::Table | Format::Expanded => {}
         Format::Tsv => {
-            for (i, field) in fields.iter().enumerate() {
-                if i != 0 {
-                    out.write_all(b"\t")?;
+            if !no_header {
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 {
+                        out.write_all(b"\t")?;
+                    }
+                    write_tsv_escaped(out, field.name())?;
                 }
-                write_tsv_escaped(out, field.name())?;
+                out.write_all(b"\n")?;
             }
-            out.write_all(b"\n")?;
         }
         Format::Csv => {
-            for (i, field) in fields.iter().enumerate() {
-                if i != 0 {
-                    out.write_all(b",")?;
+            if !no_header {
+                for (i, field) in fields.iter().enumerate() {
+                    if i != 0 {
+                        out.write_all(b",")?;
+                    }
+                    write_csv_escaped(out, field.name())?;
                 }
-                write_csv_escaped(out, field.name())?;
+                out.write_all(b"\n")?;
+            }
+        }
+        Format::Markdown => {
+            out.write_all(b"|")?;
+            for field in fields {
+                out.write_all(b" ")?;
+                write_markdown_escaped(out, field.name())?;
+                out.write_all(b" |")?;
+            }
+            out.write_all(b"\n|")?;
+            for _ in fields {
+                out.write_all(b" --- |")?;
             }
             out.write_all(b"\n")?;
         }
@@ -992,6 +1078,15 @@ pub fn render(
                     }
                     out.write_all(b"\n")?;
                 }
+                Format::Markdown => {
+                    out.write_all(b"|")?;
+                    for col in batch.columns() {
+                        out.write_all(b" ")?;
+                        write_markdown_cell(out, col.as_ref(), row)?;
+                        out.write_all(b" |")?;
+                    }
+                    out.write_all(b"\n")?;
+                }
                 Format::Table => {
                     let cells = batch
                         .columns()
@@ -1012,7 +1107,7 @@ pub fn render(
     }
     match format {
         Format::Json => writeln!(out, "]}}")?,
-        Format::Jsonl | Format::Tsv | Format::Csv | Format::Expanded => {}
+        Format::Jsonl | Format::Tsv | Format::Csv | Format::Markdown | Format::Expanded => {}
         Format::Table => render_table(out, &headers, &table_rows, term_width, color)?,
     }
     Ok(())

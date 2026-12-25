@@ -198,6 +198,11 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `-r, --repo PATH` | Local checkout, subdirectory, or bare repository (default `.`) |
 | `--rev REV` | Commit, branch, tag, or two-dot range `A..B` (default `HEAD`) |
 | `--all` | Walk commits across all local branches and tags |
+| `--since / --after DATE` | Limit commits more recent than `DATE` (pushed down to `git log`) |
+| `--until / --before DATE` | Limit commits older than `DATE` (pushed down to `git log`) |
+| `--author PATTERN` | Limit commits whose author matches `PATTERN` (pushed down to `git log`) |
+| `--first-parent` | Follow only the first parent upon seeing a merge commit |
+| `--path PATHSPEC` | Limit history scans to commits touching `PATHSPEC` (repeatable) |
 | `--mailmap` | Canonicalize author and committer identities using `.mailmap` |
 | `--renames` | Detect file renames (`-M`) in `changes`, `diff`, and `search_diffs` |
 | `-f, --file PATH` | Read SQL from a file, or `-` for stdin (positional `-` also reads stdin) |
@@ -207,8 +212,10 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `--jsonl` | One compact JSON object per row (NDJSON) |
 | `--tsv` | Escaped tab-separated values with a header row |
 | `--csv` | RFC 4180 comma-separated values with a header row |
+| `--markdown / --md` | GitHub-flavored Markdown pipe table |
+| `--no-header` | Omit the header row in `--tsv` and `--csv` output |
 
-Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt, `askgit schema [name]` to inspect a table or function, or `askgit --help` for a quick cheat sheet.
+Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv`/`--markdown` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt, `askgit schema [name]` to inspect a table or function, `askgit completions <bash|zsh|fish>` for shell completions, or `askgit --help` for a quick cheat sheet.
 
 ## Using `askgit` with coding agents
 

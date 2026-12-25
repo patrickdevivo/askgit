@@ -229,8 +229,9 @@ Non-merge commit path changes in `--rev` whose diff matches `pattern` (`git log 
 
 - `--json` emits a single object with version 1, the canonical directory supplied as repo, resolved revision or null, columns with Arrow type descriptions, and rows keyed by result name. Alias expressions explicitly. Nulls, booleans and ordinary numbers are JSON primitives. Timestamps are ISO 8601 with a Z suffix. Exact decimals, oversized integers and complex values can be strings.
 - `--jsonl` emits one compact JSON object per row (NDJSON) using the same value encoding without the outer envelope.
-- `--tsv` emits a header row followed by tab-separated rows, escaping `\`, tabs, CR and LF so every row stays single-line, with NULL rendered as an empty field.
-- `--csv` emits RFC 4180 comma-separated values with a header row, quoting fields containing commas, quotes or line breaks, with NULL rendered as an empty field.
+- `--tsv` emits a header row (omitted with `--no-header`) followed by tab-separated rows, escaping `\`, tabs, CR and LF so every row stays single-line, with NULL rendered as an empty field.
+- `--csv` emits RFC 4180 comma-separated values with a header row (omitted with `--no-header`), quoting fields containing commas, quotes or line breaks, with NULL rendered as an empty field.
+- `--markdown` (`--md`) emits a GitHub-flavored Markdown pipe table, escaping `|` as `\|` and line breaks as `<br>`, with NULL rendered as an empty cell.
 
 Prefer scalar result columns. Results are never silently truncated. Bound large responses in SQL. On a runtime error discard stdout and check the exit code and stderr.
 
