@@ -42,11 +42,15 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 | `changes` | Files touched per non-merge commit, with optional status, hashes, modes, and line counts |
 | `files` | Tracked files in the committed tree at the selected revision |
 | `parents` | Ordered parent edges for walking merges and first-parent history |
+| `trailers` | Parsed commit trailers (`Co-authored-by`, `Signed-off-by`, etc.) per commit |
 | `refs` | Local branches, remotes, and tags with resolved commit targets |
+| `branches` | Local and remote-tracking branches with upstream ahead/behind status |
 | `tags` | Lightweight and annotated tags with tagger metadata and messages |
 | `status` | Working tree and staged index changes relative to `HEAD` (excluding ignored files) |
+| `tree([rev])` | Tracked files in the committed tree at any historical revision |
 | `diff(base, head, [renames])` | Net file changes and line counts between any two revisions, including merges (opt-in rename detection) |
 | `diff_hunks(base, head, [path], [renames])` | Added and deleted lines with exact line numbers between any two revisions |
+| `diff_worktree([scope], [path], [renames])` | Added and deleted lines in the working tree or index (`unstaged`, `staged`, or `all`) |
 | `blame(path, [rev])` | Line-by-line authorship for any tracked file at any revision |
 | `read_file(path, [rev])` | Contents and byte size of any tracked UTF-8 file at any revision |
 | `grep(pattern, [rev], [pathspec])` | Search tracked text files at any revision (regex or fixed string) |

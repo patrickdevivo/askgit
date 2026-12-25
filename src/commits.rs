@@ -250,6 +250,121 @@ impl Scan for Parents {
     }
 }
 
+pub struct Trailers {
+    ids: Vec<u64>,
+    need_commit: bool,
+    log: Option<GitStream>,
+    commit: String,
+    entries: Vec<(String, String)>,
+    next_entry: usize,
+    offset: i64,
+}
+
+impl Scan for Trailers {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "trailers",
+        signature: None,
+        key: &["commit_hash", "trailer_number"],
+        scope: "One row per commit trailer (such as Co-authored-by or Signed-off-by) across reachable commits in --rev.",
+        columns: &[
+            Column {
+                name: "commit_hash",
+                ty: Type::Text,
+                nullable: false,
+                description: "Full commit object ID",
+            },
+            Column {
+                name: "trailer_number",
+                ty: Type::Integer,
+                nullable: false,
+                description: "1-based trailer order within the commit",
+            },
+            Column {
+                name: "key",
+                ty: Type::Text,
+                nullable: false,
+                description: "Trailer key (for example Co-authored-by)",
+            },
+            Column {
+                name: "value",
+                ty: Type::Text,
+                nullable: false,
+                description: "Unfolded trailer value",
+            },
+        ],
+    };
+    type Args = ();
+
+    fn bind(_: &BindInfo, _: &History) -> Result<()> {
+        Ok(())
+    }
+
+    fn open(history: &History, _: &(), ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            anyhow::ensure!(id == u64::MAX || id < 4, "invalid trailers projection");
+        }
+        let need_commit = ids.contains(&0);
+        let format = if need_commit {
+            "%H%x00%(trailers:only,unfold,separator=%x1f,key_value_separator=%x1e)"
+        } else {
+            "%(trailers:only,unfold,separator=%x1f,key_value_separator=%x1e)"
+        };
+        Ok(Self {
+            ids,
+            need_commit,
+            log: history.scan(format, &["--no-patch"])?,
+            commit: String::new(),
+            entries: Vec::new(),
+            next_entry: 0,
+            offset: 0,
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        let Some(log) = &mut self.log else {
+            return Ok(0);
+        };
+        for row in 0..limit {
+            while self.next_entry >= self.entries.len() {
+                if self.need_commit {
+                    let Some(hash) = log.next_field()? else {
+                        return Ok(row);
+                    };
+                    hash.clone_into(&mut self.commit);
+                }
+                let Some(raw) = log.next_field()? else {
+                    anyhow::ensure!(!self.need_commit, "incomplete trailers record");
+                    return Ok(row);
+                };
+                self.entries.clear();
+                self.next_entry = 0;
+                if !raw.is_empty() {
+                    for pair in raw.split('\x1f') {
+                        if let Some((k, v)) = pair.split_once('\x1e') {
+                            self.entries.push((k.to_owned(), v.to_owned()));
+                        }
+                    }
+                }
+            }
+            let num: i32 = (self.next_entry + 1).try_into()?;
+            let (key, val) = &self.entries[self.next_entry];
+            for (&id, v) in self.ids.iter().zip(&mut *vectors) {
+                match id {
+                    0 => v.insert(row, self.commit.as_str()),
+                    1 => v.as_mut_slice::<i32>()[row] = num,
+                    2 => v.insert(row, key.as_str()),
+                    3 => v.insert(row, val.as_str()),
+                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    _ => anyhow::bail!("invalid trailers projection"),
+                }
+            }
+            self.next_entry += 1;
+            self.offset += 1;
+        }
+        Ok(limit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

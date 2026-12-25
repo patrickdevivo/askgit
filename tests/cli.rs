@@ -935,8 +935,8 @@ fn cli_file_stdin_and_compact_formats() {
 
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
-    assert_eq!(schema["tables"].as_array().unwrap().len(), 7);
-    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 6);
+    assert_eq!(schema["tables"].as_array().unwrap().len(), 9);
+    assert_eq!(schema["table_functions"].as_array().unwrap().len(), 8);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
     assert!(run(r, &["--csv", "schema"]).status.success());
@@ -1817,6 +1817,149 @@ fn diff_hunks_tracks_line_numbers_filters_and_edge_cases() {
     );
     assert!(
         !run(r, &["select * from diff_hunks('missing', 'HEAD')"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn tree_branches_trailers_and_diff_worktree() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    // Unborn HEAD: tree() and trailers return 0 rows; staged diff_worktree still works.
+    assert_eq!(query(r, &["select * from tree()"])["rows"], json!([]));
+    assert_eq!(query(r, &["select * from trailers"])["rows"], json!([]));
+    fs::write(r.join("init.txt"), "alpha\n").unwrap();
+    git(r, &["add", "init.txt"]);
+    let unborn_staged = query(
+        r,
+        &["select path, new_line_no, kind, line from diff_worktree(scope := 'staged')"],
+    );
+    assert_eq!(
+        unborn_staged["rows"],
+        json!([{"path": "init.txt", "new_line_no": 1, "kind": "+", "line": "alpha"}])
+    );
+    git(
+        r,
+        &[
+            "commit",
+            "-m",
+            "initial\n\nCo-authored-by: Bob <bob@example.org>\nSigned-off-by: Ada <ada@example.org>",
+        ],
+    );
+    let c1 = git(r, &["rev-parse", "HEAD"]);
+    git(r, &["tag", "v1"]);
+
+    // Second commit on a feature branch tracking main, plus a gone-upstream branch and remote ref.
+    git(r, &["checkout", "-q", "-b", "old"]);
+    git(r, &["checkout", "-q", "-b", "stale"]);
+    git(r, &["branch", "--set-upstream-to=old", "stale"]);
+    git(r, &["branch", "-D", "old"]);
+
+    git(r, &["checkout", "-q", "-b", "feat", "main"]);
+    git(r, &["branch", "--set-upstream-to=main", "feat"]);
+    fs::write(r.join("init.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(r.join("extra.txt"), "only-on-feat\n").unwrap();
+    git(r, &["add", "."]);
+    git(r, &["commit", "-m", "feat commit"]);
+
+    // Clone into a bare remote and fetch so refs/remotes/origin/HEAD exists and gets skipped.
+    let remote = tempfile::tempdir().unwrap();
+    git(
+        r,
+        &["clone", "--bare", "-q", ".", remote.path().to_str().unwrap()],
+    );
+    git(
+        r,
+        &["remote", "add", "origin", remote.path().to_str().unwrap()],
+    );
+    git(r, &["fetch", "-q", "origin"]);
+    git(r, &["remote", "set-head", "origin", "-a"]);
+
+    // tree(rev) inspects historical trees without changing --rev.
+    let v1_tree = query(r, &["select path from tree('v1') order by path"]);
+    assert_eq!(v1_tree["rows"], json!([{"path": "init.txt"}]));
+    let head_tree = query(r, &["select path from tree() order by path"]);
+    assert_eq!(
+        head_tree["rows"],
+        json!([{"path": "extra.txt"}, {"path": "init.txt"}])
+    );
+
+    // branches reports local & remote branches, tracking state, and skips origin/HEAD symref.
+    let branch_sql = "select name, is_remote, is_head, upstream, ahead, behind, track_status \
+                      from branches where not is_remote order by name";
+    assert_eq!(
+        query(r, &[branch_sql])["rows"],
+        json!([
+            {"name": "feat", "is_remote": false, "is_head": true, "upstream": "main", "ahead": 1, "behind": 0, "track_status": "ahead"},
+            {"name": "main", "is_remote": false, "is_head": false, "upstream": null, "ahead": null, "behind": null, "track_status": null},
+            {"name": "stale", "is_remote": false, "is_head": false, "upstream": "old", "ahead": null, "behind": null, "track_status": "gone"}
+        ])
+    );
+    let remote_sql = "select name from branches where is_remote order by name";
+    assert_eq!(
+        query(r, &[remote_sql])["rows"],
+        json!([
+            {"name": "origin/feat"},
+            {"name": "origin/main"},
+            {"name": "origin/stale"}
+        ])
+    );
+
+    // trailers extracts ordered key/value pairs per commit.
+    let trailers_sql = "select commit_hash, trailer_number, key, value \
+                        from trailers order by commit_hash, trailer_number";
+    assert_eq!(
+        query(r, &[trailers_sql])["rows"],
+        json!([
+            {"commit_hash": c1, "trailer_number": 1, "key": "Co-authored-by", "value": "Bob <bob@example.org>"},
+            {"commit_hash": c1, "trailer_number": 2, "key": "Signed-off-by", "value": "Ada <ada@example.org>"}
+        ])
+    );
+
+    // diff_worktree supports staged, unstaged (default), and all scopes, and rejects bare repos.
+    fs::write(r.join("init.txt"), "alpha\nbeta-staged\n").unwrap();
+    git(r, &["add", "init.txt"]);
+    fs::write(r.join("init.txt"), "alpha\nbeta-staged\ngamma-unstaged\n").unwrap();
+
+    let staged_sql = "select path, old_line_no, new_line_no, kind, line \
+                      from diff_worktree(scope := 'staged') \
+                      order by coalesce(old_line_no, new_line_no), kind desc";
+    assert_eq!(
+        query(r, &[staged_sql])["rows"],
+        json!([
+            {"path": "init.txt", "old_line_no": 2, "new_line_no": null, "kind": "-", "line": "beta"},
+            {"path": "init.txt", "old_line_no": null, "new_line_no": 2, "kind": "+", "line": "beta-staged"}
+        ])
+    );
+
+    let unstaged_sql = "select path, new_line_no, kind, line from diff_worktree()";
+    assert_eq!(
+        query(r, &[unstaged_sql])["rows"],
+        json!([{"path": "init.txt", "new_line_no": 3, "kind": "+", "line": "gamma-unstaged"}])
+    );
+
+    let all_sql = "select path, old_line_no, new_line_no, kind, line \
+                   from diff_worktree(scope := 'all', path := 'init.txt') \
+                   order by coalesce(old_line_no, new_line_no), kind desc";
+    assert_eq!(
+        query(r, &[all_sql])["rows"],
+        json!([
+            {"path": "init.txt", "old_line_no": 2, "new_line_no": null, "kind": "-", "line": "beta"},
+            {"path": "init.txt", "old_line_no": null, "new_line_no": 2, "kind": "+", "line": "beta-staged"},
+            {"path": "init.txt", "old_line_no": null, "new_line_no": 3, "kind": "+", "line": "gamma-unstaged"}
+        ])
+    );
+
+    assert!(
+        !run(r, &["select * from diff_worktree(scope := 'invalid')"])
+            .status
+            .success()
+    );
+    assert!(
+        !run(remote.path(), &["select * from diff_worktree()"])
             .status
             .success()
     );
