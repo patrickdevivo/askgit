@@ -835,8 +835,12 @@ fn write_markdown_escaped(out: &mut impl Write, s: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_cell_null(col: &dyn Array, row: usize) -> bool {
+    matches!(col.data_type(), DataType::Null) || col.is_null(row)
+}
+
 fn write_markdown_cell(out: &mut impl Write, col: &dyn Array, row: usize) -> Result<()> {
-    if col.is_null(row) {
+    if is_cell_null(col, row) {
         return Ok(());
     }
     match value(col, row)? {
@@ -858,7 +862,7 @@ fn write_timestamp(out: &mut impl Write, ts: &TimestampMicrosecondArray, row: us
 }
 
 fn write_json_cell(out: &mut impl Write, col: &dyn Array, row: usize) -> Result<()> {
-    if col.is_null(row) {
+    if is_cell_null(col, row) {
         out.write_all(b"null")?;
         return Ok(());
     }
@@ -895,7 +899,7 @@ fn write_delimited_cell(
     row: usize,
     csv: bool,
 ) -> Result<()> {
-    if col.is_null(row) {
+    if is_cell_null(col, row) {
         return Ok(());
     }
     let any = col.as_any();
@@ -956,7 +960,7 @@ fn write_json_row(
 }
 
 fn value(col: &dyn Array, row: usize) -> Result<Value> {
-    if col.is_null(row) {
+    if is_cell_null(col, row) {
         return Ok(Value::Null);
     }
     // Arrow's default formatter requires a time zone database for named zones.
