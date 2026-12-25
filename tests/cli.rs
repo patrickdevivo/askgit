@@ -1869,7 +1869,13 @@ fn tree_branches_trailers_and_diff_worktree() {
     let remote = tempfile::tempdir().unwrap();
     git(
         r,
-        &["clone", "--bare", "-q", ".", remote.path().to_str().unwrap()],
+        &[
+            "clone",
+            "--bare",
+            "-q",
+            ".",
+            remote.path().to_str().unwrap(),
+        ],
     );
     git(
         r,
