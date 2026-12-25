@@ -1,7 +1,7 @@
 //! Point-in-time file inspection: blame(path) and read_file(path).
 use crate::{
     git::{GitStream, History, git},
-    table::{Column, Scan, Schema, Type},
+    table::{Column, Scan, Schema, Type, set_i32, set_i64},
 };
 use anyhow::{Context, Result, bail, ensure};
 use duckdb::{
@@ -199,12 +199,12 @@ impl Scan for Blame {
             };
             for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                 match id {
-                    0 => v.as_mut_slice::<i32>()[row] = final_line,
+                    0 => set_i32(v, row, final_line),
                     1 => v.insert(row, self.commit.as_str()),
-                    2 => v.as_mut_slice::<i32>()[row] = orig_line,
+                    2 => set_i32(v, row, orig_line),
                     3 => v.insert(row, orig_path),
                     4 => v.insert(row, line_text),
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => bail!("invalid blame projection"),
                 }
             }
@@ -389,9 +389,9 @@ impl Scan for ReadFile {
             match id {
                 0 => v.insert(0, file.path.as_str()),
                 1 => v.insert(0, file.object_hash.as_str()),
-                2 => v.as_mut_slice::<i64>()[0] = file.size,
+                2 => set_i64(v, 0, file.size),
                 3 => v.insert(0, file.content.as_deref().context("missing file content")?),
-                u64::MAX => v.as_mut_slice::<i64>()[0] = 0,
+                u64::MAX => set_i64(v, 0, 0),
                 _ => bail!("invalid read_file projection"),
             }
         }
@@ -548,9 +548,9 @@ impl Scan for Grep {
             for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                 match id {
                     0 => v.insert(row, self.path_buf.as_str()),
-                    1 => v.as_mut_slice::<i32>()[row] = line_no,
+                    1 => set_i32(v, row, line_no),
                     2 => v.insert(row, line),
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => bail!("invalid grep projection"),
                 }
             }

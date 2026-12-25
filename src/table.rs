@@ -125,6 +125,27 @@ impl<S: Scan> VTab for Source<S> {
     }
 }
 
+pub fn set_i32(v: &mut FlatVector, row: usize, value: i32) {
+    // SAFETY: callers bind the column with Type::Integer and row < vector capacity.
+    unsafe {
+        v.as_mut_slice::<i32>()[row] = value;
+    }
+}
+
+pub fn set_i64(v: &mut FlatVector, row: usize, value: i64) {
+    // SAFETY: callers bind the column with Type::Bigint/Timestamp (or rowid) and row < capacity.
+    unsafe {
+        v.as_mut_slice::<i64>()[row] = value;
+    }
+}
+
+pub fn set_bool(v: &mut FlatVector, row: usize, value: bool) {
+    // SAFETY: callers bind the column with Type::Boolean and row < vector capacity.
+    unsafe {
+        v.as_mut_slice::<bool>()[row] = value;
+    }
+}
+
 pub fn register_as<S: Scan>(db: &Connection, name: &str, history: &History) -> Result<()> {
     db.register_table_function_with_extra_info::<Source<S>, _>(name, history)?;
     Ok(())

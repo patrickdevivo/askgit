@@ -1,6 +1,6 @@
 use crate::{
     git::{GitStream, History},
-    table::{Column, Scan, Schema, Type},
+    table::{Column, Scan, Schema, Type, set_i32, set_i64},
 };
 use anyhow::{Context, Result};
 use duckdb::{
@@ -128,16 +128,20 @@ impl Scan for Commits {
                 match self.columns[field] {
                     Type::Text => vector.insert(row, value),
                     Type::Integer => {
-                        vector.as_mut_slice::<i32>()[row] =
-                            value.split_ascii_whitespace().count().try_into()?
+                        set_i32(
+                            vector,
+                            row,
+                            value.split_ascii_whitespace().count().try_into()?,
+                        );
                     }
                     Type::Timestamp => {
-                        vector.as_mut_slice::<i64>()[row] = value
+                        let ts = value
                             .parse::<i64>()?
                             .checked_mul(1_000_000)
-                            .context("timestamp overflow")?
+                            .context("timestamp overflow")?;
+                        set_i64(vector, row, ts);
                     }
-                    Type::Bigint => vector.as_mut_slice::<i64>()[row] = self.offset,
+                    Type::Bigint => set_i64(vector, row, self.offset),
                     Type::Boolean => unreachable!(),
                 }
             }
@@ -237,9 +241,9 @@ impl Scan for Parents {
             for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                 match id {
                     0 => v.insert(row, self.commit.as_str()),
-                    1 => v.as_mut_slice::<i32>()[row] = parent_num,
+                    1 => set_i32(v, row, parent_num),
                     2 => v.insert(row, parent_hash),
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => anyhow::bail!("invalid parents projection"),
                 }
             }
@@ -351,10 +355,10 @@ impl Scan for Trailers {
             for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                 match id {
                     0 => v.insert(row, self.commit.as_str()),
-                    1 => v.as_mut_slice::<i32>()[row] = num,
+                    1 => set_i32(v, row, num),
                     2 => v.insert(row, key.as_str()),
                     3 => v.insert(row, val.as_str()),
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => anyhow::bail!("invalid trailers projection"),
                 }
             }

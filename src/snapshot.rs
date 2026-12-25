@@ -1,7 +1,7 @@
 //! Committed tree entries and the repository's live ref namespace.
 use crate::{
     git::{GitStream, History, git},
-    table::{Column, Scan, Schema, Type},
+    table::{Column, Scan, Schema, Type, set_bool, set_i32, set_i64},
 };
 use anyhow::{Context, Result, ensure};
 use duckdb::{
@@ -34,7 +34,7 @@ impl Projection {
     ) -> Result<()> {
         for (&id, v) in self.ids.iter().zip(vectors) {
             if id == u64::MAX {
-                v.as_mut_slice::<i64>()[row] = self.offset;
+                set_i64(v, row, self.offset);
             } else {
                 match fields.get(id as usize).context("invalid projection")? {
                     Some(value) => v.insert(row, *value),
@@ -471,14 +471,14 @@ impl Scan for Tags {
                         None => v.set_null(row),
                     },
                     6 => match tagged_at {
-                        Some(ts) => v.as_mut_slice::<i64>()[row] = ts,
+                        Some(ts) => set_i64(v, row, ts),
                         None => v.set_null(row),
                     },
                     7 => match message {
                         Some(s) => v.insert(row, s),
                         None => v.set_null(row),
                     },
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => anyhow::bail!("invalid tags projection"),
                 }
             }
@@ -613,12 +613,12 @@ impl Scan for Status {
                         Some(s) => v.insert(row, s),
                         None => v.set_null(row),
                     },
-                    3 => v.as_mut_slice::<bool>()[row] = staged,
+                    3 => set_bool(v, row, staged),
                     4 => match old_path.as_deref() {
                         Some(s) => v.insert(row, s),
                         None => v.set_null(row),
                     },
-                    u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                    u64::MAX => set_i64(v, row, self.offset),
                     _ => anyhow::bail!("invalid status projection"),
                 }
             }
@@ -797,26 +797,26 @@ impl Scan for Branches {
                 for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                     match id {
                         0 => v.insert(row, name),
-                        1 => v.as_mut_slice::<bool>()[row] = is_remote,
-                        2 => v.as_mut_slice::<bool>()[row] = is_head,
+                        1 => set_bool(v, row, is_remote),
+                        2 => set_bool(v, row, is_head),
                         3 => v.insert(row, commit_hash),
                         4 => match upstream {
                             Some(s) => v.insert(row, s),
                             None => v.set_null(row),
                         },
                         5 => match ahead {
-                            Some(n) => v.as_mut_slice::<i32>()[row] = n,
+                            Some(n) => set_i32(v, row, n),
                             None => v.set_null(row),
                         },
                         6 => match behind {
-                            Some(n) => v.as_mut_slice::<i32>()[row] = n,
+                            Some(n) => set_i32(v, row, n),
                             None => v.set_null(row),
                         },
                         7 => match track_status {
                             Some(s) => v.insert(row, s),
                             None => v.set_null(row),
                         },
-                        u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                        u64::MAX => set_i64(v, row, self.offset),
                         _ => anyhow::bail!("invalid branches projection"),
                     }
                 }
