@@ -15,7 +15,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-duckdb = { version = "1.4.4", features = ["bundled", "vtab", "json"] }
+duckdb = { version = "1.20001.0", features = ["bundled", "vtab", "json"] }
 serde_json = "1"
 comfy-table = { version = "7.1", default-features = false }
 
