@@ -1,6 +1,6 @@
 # Schema
 
-Run `askgit schema --json` for live capabilities. `commits`, `parents` and `changes` share a history selection. `files` lists the tree at its tip. `refs`, `tags` and `status` describe the local repository at scan time. `diff`, `diff_hunks`, `blame`, `read_file`, `grep` and `search_diffs` are parameterized table functions.
+Run `askgit schema --json` for live capabilities. `commits`, `parents`, `trailers` and `changes` share a history selection. `files` lists the tree at its tip. `refs`, `branches`, `tags` and `status` describe the local repository at scan time. `tree`, `diff`, `diff_hunks`, `diff_worktree`, `blame`, `read_file`, `grep` and `search_diffs` are parameterized table functions.
 
 ## commits
 
@@ -79,6 +79,32 @@ One ordered edge per `(commit_hash, parent_number)` for reachable commits in `--
 | parent_number | INTEGER | 1-based parent order (1 is first parent) |
 | parent_hash | VARCHAR | Full parent commit ID |
 
+## trailers
+
+One row per parsed commit trailer (`Co-authored-by`, `Signed-off-by`, `Reviewed-by`, etc.) across reachable commits in `--rev`. Multi-line trailers are unfolded by Git. Commits without trailers produce zero rows.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| commit_hash | VARCHAR | Full commit ID |
+| trailer_number | INTEGER | 1-based trailer order within the commit |
+| key | VARCHAR | Trailer key |
+| value | VARCHAR | Unfolded trailer value |
+
+## branches
+
+One row per local (`refs/heads/*`) and remote-tracking (`refs/remotes/*`) branch at scan time, independent of `--rev`. Excludes symbolic remote HEAD aliases such as `origin/HEAD`. Omitting `ahead`, `behind`, and `track_status` skips Git upstream rev-list tracking work.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| name | VARCHAR | Branch name without `refs/heads/` or `refs/remotes/` prefix |
+| is_remote | BOOLEAN | `true` for remote-tracking branches, `false` for local branches |
+| is_head | BOOLEAN | `true` for the currently checked-out branch |
+| commit_hash | VARCHAR | Full tip commit ID |
+| upstream | VARCHAR | Configured upstream branch name, NULL if none |
+| ahead | INTEGER | Commits ahead of upstream, NULL if no upstream or gone |
+| behind | INTEGER | Commits behind upstream, NULL if no upstream or gone |
+| track_status | VARCHAR | `up-to-date`, `ahead`, `behind`, `diverged`, `gone`, or NULL if no upstream |
+
 ## tags
 
 One row per local `refs/tags/*` entry at scan time, independent of `--rev`. Covers both annotated and lightweight tags. Annotation metadata columns are NULL for lightweight tags. Nested annotated tags are peeled to the final non-tag object.
@@ -110,6 +136,17 @@ One row per path with staged or unstaged changes (or untracked files) in the wor
 
 `askgit schema --json` lists parameterized Git primitives under `table_functions`.
 
+### tree(rev := NULL)
+
+One tracked leaf per `path` in the committed tree at `rev` (defaulting to the pinned tip of `--rev`). Accepts any commit, branch, tag, or tree revision (including subtrees such as `HEAD:src`). Uses the same columns and `--name-only` projection pushdown as `files`.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| path | VARCHAR | Exact repository-relative UTF-8 path (key) |
+| object_hash | VARCHAR | Full blob or submodule commit ID |
+| object_type | VARCHAR | `blob` or `commit` |
+| mode | VARCHAR | Octal Git mode such as `100644`, `100755`, `120000` or `160000` |
+
 ### diff(base, head, renames := false)
 
 Net path changes between two resolved trees (`base` to `head`), including changes introduced by merges. Both arguments accept any single commit, branch, tag or tree revision. Moves appear as `D` and `A` by default, or as `R` with `old_path` populated when `renames := true` (or `--renames`). Primary key is `path`. Selecting only `path` skips raw metadata and line diffs.
@@ -135,6 +172,10 @@ Added and deleted lines between two resolved trees (`base` to `head`), optionall
 | kind | VARCHAR | `'+'` for added line, `'-'` for deleted line |
 | hunk_header | VARCHAR | Unified diff hunk header (`@@ -a,b +c,d @@`) |
 | line | VARCHAR | Changed line text without leading `+/-` or trailing LF |
+
+### diff_worktree(scope := 'unstaged', path := NULL, renames := false)
+
+Added and deleted lines in the working tree or staging area, optionally filtered by repository-relative `path`. `scope` selects `'unstaged'` (working tree vs index, default), `'staged'` (index vs `HEAD`), or `'all'` (working tree vs `HEAD`). Requires a working tree (rejected on bare repositories). Uses the same columns as `diff_hunks` and skips binary files.
 
 ### blame(path, rev := NULL)
 

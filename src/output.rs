@@ -1,9 +1,9 @@
 use crate::{
-    changes::{Changes, Diff, DiffHunks, SearchDiffs},
-    commits::{Commits, Parents},
+    changes::{Changes, Diff, DiffHunks, DiffWorktree, SearchDiffs},
+    commits::{Commits, Parents, Trailers},
     git::History,
     inspect::{Blame, Grep, ReadFile},
-    snapshot::{Files, Refs, Status, Tags},
+    snapshot::{Branches, Files, Refs, Status, Tags, Tree},
     table::{Scan, Schema},
 };
 use anyhow::{Context, Result, bail};
@@ -49,13 +49,17 @@ pub fn schema(out: &mut impl Write, format: Format, filter: Option<&str>) -> Res
         Changes::SCHEMA,
         Files::SCHEMA,
         Refs::SCHEMA,
+        Branches::SCHEMA,
         Parents::SCHEMA,
+        Trailers::SCHEMA,
         Tags::SCHEMA,
         Status::SCHEMA,
     ];
     let all_functions = [
+        Tree::SCHEMA,
         Diff::SCHEMA,
         DiffHunks::SCHEMA,
+        DiffWorktree::SCHEMA,
         Blame::SCHEMA,
         ReadFile::SCHEMA,
         Grep::SCHEMA,

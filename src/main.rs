@@ -29,15 +29,19 @@ const AFTER_HELP: &str = "\
 Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
   commits(commit_hash, tree_hash, parent_count, author_name, author_email, authored_at, committer_name, committer_email, committed_at, subject, message)
   parents(commit_hash, parent_number, parent_hash)
+  trailers(commit_hash, trailer_number, key, value)
   changes(commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
   files(path, object_hash, object_type, mode)
   refs(ref_name, object_hash, object_type, commit_hash)
+  branches(name, is_remote, is_head, commit_hash, upstream, ahead, behind, track_status)
   tags(tag_name, tag_hash, target_hash, target_type, tagger_name, tagger_email, tagged_at, message)
   status(path, index_status, worktree_status, staged, old_path)
 
 Table functions:
+  tree(rev := NULL) -> (path, object_hash, object_type, mode)
   diff(base, head, renames := false) -> (path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
   diff_hunks(base, head, path := NULL, renames := false) -> (path, old_line_no, new_line_no, kind, hunk_header, line)
+  diff_worktree(scope := 'unstaged', path := NULL, renames := false) -> (path, old_line_no, new_line_no, kind, hunk_header, line)
   blame(path, rev := NULL) -> (line_no, commit_hash, original_line_no, original_path, line)
   read_file(path, rev := NULL, max_bytes := 1048576) -> (path, object_hash, size, content)
   grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) -> (path, line_no, line)
@@ -53,11 +57,15 @@ Examples:
 const SETUP_SQL: &str = "\
 CREATE VIEW commits AS SELECT * FROM git_commits();
 CREATE VIEW parents AS SELECT * FROM git_parents();
+CREATE VIEW trailers AS SELECT * FROM git_trailers();
 CREATE VIEW changes AS SELECT * FROM git_changes();
 CREATE VIEW files AS SELECT * FROM git_files();
 CREATE VIEW refs AS SELECT * FROM git_refs();
+CREATE VIEW branches AS SELECT * FROM git_branches();
 CREATE VIEW tags AS SELECT * FROM git_tags();
 CREATE VIEW status AS SELECT * FROM git_status();
+CREATE MACRO tree(rev := NULL) AS TABLE
+  SELECT * FROM git_tree(coalesce(rev::VARCHAR, ''));
 CREATE MACRO diff(base, head, renames := false) AS TABLE
   SELECT * FROM git_diff(
     coalesce(base::VARCHAR, ''),
@@ -68,6 +76,12 @@ CREATE MACRO diff_hunks(base, head, path := NULL, renames := false) AS TABLE
   SELECT * FROM git_diff_hunks(
     coalesce(base::VARCHAR, ''),
     coalesce(head::VARCHAR, ''),
+    coalesce(path::VARCHAR, ''),
+    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
+  );
+CREATE MACRO diff_worktree(scope := 'unstaged', path := NULL, renames := false) AS TABLE
+  SELECT * FROM git_diff_worktree(
+    coalesce(scope::VARCHAR, 'unstaged'),
     coalesce(path::VARCHAR, ''),
     CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
   );
@@ -268,13 +282,17 @@ fn open_db(history: &History) -> Result<Connection> {
     let db = Connection::open_in_memory_with_flags(config).context("opening in-memory DuckDB")?;
     table::register::<commits::Commits>(&db, history)?;
     table::register::<commits::Parents>(&db, history)?;
+    table::register::<commits::Trailers>(&db, history)?;
     table::register::<changes::Changes>(&db, history)?;
     table::register::<snapshot::Files>(&db, history)?;
+    table::register::<snapshot::Tree>(&db, history)?;
     table::register::<snapshot::Refs>(&db, history)?;
+    table::register::<snapshot::Branches>(&db, history)?;
     table::register::<snapshot::Tags>(&db, history)?;
     table::register::<snapshot::Status>(&db, history)?;
     table::register::<changes::Diff>(&db, history)?;
     table::register::<changes::DiffHunks>(&db, history)?;
+    table::register::<changes::DiffWorktree>(&db, history)?;
     table::register::<changes::SearchDiffs>(&db, history)?;
     table::register::<inspect::Blame>(&db, history)?;
     table::register::<inspect::ReadFile>(&db, history)?;

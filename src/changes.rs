@@ -722,14 +722,46 @@ fn parse_hunk_header(line: &str) -> Result<(i32, usize, i32, usize)> {
     Ok((os, oc, ns, nc))
 }
 
-pub struct DiffHunksArgs {
-    base: String,
-    head: String,
-    path: Option<String>,
-    renames: bool,
-}
+const HUNK_COLUMNS: &[Column] = &[
+    Column {
+        name: "path",
+        ty: Type::Text,
+        nullable: false,
+        description: "Exact repository-relative path",
+    },
+    Column {
+        name: "old_line_no",
+        ty: Type::Integer,
+        nullable: true,
+        description: "1-based line number in base, NULL for added lines",
+    },
+    Column {
+        name: "new_line_no",
+        ty: Type::Integer,
+        nullable: true,
+        description: "1-based line number in head, NULL for deleted lines",
+    },
+    Column {
+        name: "kind",
+        ty: Type::Text,
+        nullable: false,
+        description: "'+' for added line, '-' for deleted line",
+    },
+    Column {
+        name: "hunk_header",
+        ty: Type::Text,
+        nullable: false,
+        description: "Unified diff hunk header (@@ -a,b +c,d @@)",
+    },
+    Column {
+        name: "line",
+        ty: Type::Text,
+        nullable: false,
+        description: "Changed line text without leading +/- or trailing LF",
+    },
+];
 
-pub struct DiffHunks {
+struct HunkReader {
     ids: Vec<u64>,
     stream: GitStream,
     old_path: Option<String>,
@@ -742,109 +774,11 @@ pub struct DiffHunks {
     offset: i64,
 }
 
-impl Scan for DiffHunks {
-    const SCHEMA: &'static Schema = &Schema {
-        name: "diff_hunks",
-        signature: Some("diff_hunks(base, head, path := NULL, renames := false)"),
-        key: &["path", "old_line_no", "new_line_no"],
-        scope: "Added and deleted lines between two resolved trees (base to head), optionally filtered by pathspec. Skips binary files.",
-        columns: &[
-            Column {
-                name: "path",
-                ty: Type::Text,
-                nullable: false,
-                description: "Exact repository-relative path",
-            },
-            Column {
-                name: "old_line_no",
-                ty: Type::Integer,
-                nullable: true,
-                description: "1-based line number in base, NULL for added lines",
-            },
-            Column {
-                name: "new_line_no",
-                ty: Type::Integer,
-                nullable: true,
-                description: "1-based line number in head, NULL for deleted lines",
-            },
-            Column {
-                name: "kind",
-                ty: Type::Text,
-                nullable: false,
-                description: "'+' for added line, '-' for deleted line",
-            },
-            Column {
-                name: "hunk_header",
-                ty: Type::Text,
-                nullable: false,
-                description: "Unified diff hunk header (@@ -a,b +c,d @@)",
-            },
-            Column {
-                name: "line",
-                ty: Type::Text,
-                nullable: false,
-                description: "Changed line text without leading +/- or trailing LF",
-            },
-        ],
-    };
-    type Args = DiffHunksArgs;
-
-    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
-        Some(vec![
-            LogicalTypeId::Varchar.into(),
-            LogicalTypeId::Varchar.into(),
-            LogicalTypeId::Varchar.into(),
-            LogicalTypeId::Bigint.into(),
-        ])
-    }
-
-    fn bind(info: &BindInfo, history: &History) -> Result<Self::Args> {
-        let base = history.resolve_tree(&info.get_parameter(0).to_string())?;
-        let head = history.resolve_tree(&info.get_parameter(1).to_string())?;
-        let raw_path = info.get_parameter(2).to_string();
-        ensure!(!raw_path.contains('\0'), "pathspec contains a NUL byte");
-        let path = (!raw_path.is_empty()).then_some(raw_path);
-        let renames = info.get_parameter(3).to_int64() != 0;
-        Ok(DiffHunksArgs {
-            base,
-            head,
-            path,
-            renames,
-        })
-    }
-
-    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
-        for &id in &ids {
-            ensure!(id == u64::MAX || id < 6, "invalid diff_hunks projection");
-        }
-        let root = history.work_root()?;
-        let mut cmd = git(&root);
-        cmd.args([
-            "-c",
-            "core.quotePath=false",
-            "diff-tree",
-            "-r",
-            "-p",
-            "-U0",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=none",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-        ]);
-        if args.renames || history.renames {
-            cmd.arg("-M");
-        } else {
-            cmd.arg("--no-renames");
-        }
-        cmd.args([args.base.as_str(), args.head.as_str(), "--"]);
-        if let Some(p) = &args.path {
-            cmd.arg(p);
-        }
-        Ok(Self {
+impl HunkReader {
+    fn new(ids: Vec<u64>, stream: GitStream) -> Self {
+        Self {
             ids,
-            stream: GitStream::start(&mut cmd, "diff-tree", b'\n')?,
+            stream,
             old_path: None,
             cur_path: String::new(),
             hunk_header: String::new(),
@@ -853,7 +787,7 @@ impl Scan for DiffHunks {
             old_rem: 0,
             new_rem: 0,
             offset: 0,
-        })
+        }
     }
 
     fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
@@ -935,6 +869,206 @@ impl Scan for DiffHunks {
             }
         }
         Ok(limit)
+    }
+}
+
+pub struct DiffHunksArgs {
+    base: String,
+    head: String,
+    path: Option<String>,
+    renames: bool,
+}
+
+pub struct DiffHunks {
+    reader: HunkReader,
+}
+
+impl Scan for DiffHunks {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "diff_hunks",
+        signature: Some("diff_hunks(base, head, path := NULL, renames := false)"),
+        key: &["path", "old_line_no", "new_line_no"],
+        scope: "Added and deleted lines between two resolved trees (base to head), optionally filtered by pathspec. Skips binary files.",
+        columns: HUNK_COLUMNS,
+    };
+    type Args = DiffHunksArgs;
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
+        ])
+    }
+
+    fn bind(info: &BindInfo, history: &History) -> Result<Self::Args> {
+        let base = history.resolve_tree(&info.get_parameter(0).to_string())?;
+        let head = history.resolve_tree(&info.get_parameter(1).to_string())?;
+        let raw_path = info.get_parameter(2).to_string();
+        ensure!(!raw_path.contains('\0'), "pathspec contains a NUL byte");
+        let path = (!raw_path.is_empty()).then_some(raw_path);
+        let renames = info.get_parameter(3).to_int64() != 0;
+        Ok(DiffHunksArgs {
+            base,
+            head,
+            path,
+            renames,
+        })
+    }
+
+    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            ensure!(id == u64::MAX || id < 6, "invalid diff_hunks projection");
+        }
+        let root = history.work_root()?;
+        let mut cmd = git(&root);
+        cmd.args([
+            "-c",
+            "core.quotePath=false",
+            "diff-tree",
+            "-r",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        if args.renames || history.renames {
+            cmd.arg("-M");
+        } else {
+            cmd.arg("--no-renames");
+        }
+        cmd.args([args.base.as_str(), args.head.as_str(), "--"]);
+        if let Some(p) = &args.path {
+            cmd.arg(p);
+        }
+        Ok(Self {
+            reader: HunkReader::new(ids, GitStream::start(&mut cmd, "diff-tree", b'\n')?),
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        self.reader.fill(vectors, limit)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum WorktreeScope {
+    Unstaged,
+    Staged,
+    All,
+}
+
+pub struct DiffWorktreeArgs {
+    scope: WorktreeScope,
+    path: Option<String>,
+    renames: bool,
+}
+
+pub struct DiffWorktree {
+    reader: HunkReader,
+}
+
+impl Scan for DiffWorktree {
+    const SCHEMA: &'static Schema = &Schema {
+        name: "diff_worktree",
+        signature: Some("diff_worktree(scope := 'unstaged', path := NULL, renames := false)"),
+        key: &["path", "old_line_no", "new_line_no"],
+        scope: "Added and deleted lines in the working tree or index ('unstaged', 'staged', or 'all'). Requires a working tree. Skips binary files.",
+        columns: HUNK_COLUMNS,
+    };
+    type Args = DiffWorktreeArgs;
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Varchar.into(),
+            LogicalTypeId::Bigint.into(),
+        ])
+    }
+
+    fn bind(info: &BindInfo, _: &History) -> Result<Self::Args> {
+        let raw_scope = info.get_parameter(0).to_string();
+        let scope = match raw_scope.as_str() {
+            "" | "unstaged" => WorktreeScope::Unstaged,
+            "staged" => WorktreeScope::Staged,
+            "all" => WorktreeScope::All,
+            other => anyhow::bail!(
+                "invalid diff_worktree scope {other:?} (expected 'unstaged', 'staged', or 'all')"
+            ),
+        };
+        let raw_path = info.get_parameter(1).to_string();
+        ensure!(!raw_path.contains('\0'), "pathspec contains a NUL byte");
+        let path = (!raw_path.is_empty()).then_some(raw_path);
+        let renames = info.get_parameter(2).to_int64() != 0;
+        Ok(DiffWorktreeArgs {
+            scope,
+            path,
+            renames,
+        })
+    }
+
+    fn open(history: &History, args: &Self::Args, ids: Vec<u64>) -> Result<Self> {
+        for &id in &ids {
+            ensure!(id == u64::MAX || id < 6, "invalid diff_worktree projection");
+        }
+        ensure!(
+            !history.is_bare()?,
+            "diff_worktree requires a working tree (bare repository has no working tree)"
+        );
+        let root = history.work_root()?;
+        let mut cmd = git(&root);
+        cmd.args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "-p",
+            "-U0",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=none",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+        ]);
+        if args.renames || history.renames {
+            cmd.arg("-M");
+        } else {
+            cmd.arg("--no-renames");
+        }
+        match args.scope {
+            WorktreeScope::Unstaged => {}
+            WorktreeScope::Staged => {
+                cmd.arg("--cached");
+            }
+            WorktreeScope::All => {
+                if history.tip().is_some() {
+                    cmd.arg("HEAD");
+                } else {
+                    let out = git(&root)
+                        .args(["hash-object", "-t", "tree", "/dev/null"])
+                        .output()?;
+                    ensure!(out.status.success(), "cannot compute empty tree ID");
+                    let empty_tree = std::str::from_utf8(&out.stdout)?.trim().to_owned();
+                    cmd.arg(empty_tree);
+                }
+            }
+        }
+        cmd.arg("--");
+        if let Some(p) = &args.path {
+            cmd.arg(p);
+        }
+        Ok(Self {
+            reader: HunkReader::new(ids, GitStream::start(&mut cmd, "diff", b'\n')?),
+        })
+    }
+
+    fn fill(&mut self, vectors: &mut [FlatVector], limit: usize) -> Result<usize> {
+        self.reader.fill(vectors, limit)
     }
 }
 
