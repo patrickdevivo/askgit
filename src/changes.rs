@@ -1,7 +1,7 @@
 //! Stream non-merge edits and two-tree diffs. Git writes raw metadata before numstat.
 use crate::{
     git::{GitStream, History, git},
-    table::{Column, Scan, Schema, Type},
+    table::{Column, Scan, Schema, Type, set_i32, set_i64},
 };
 use anyhow::{Context, Result, ensure};
 use duckdb::{
@@ -363,7 +363,7 @@ fn write_change_row(
                     _ => Some(offset),
                 };
                 if let Some(value) = n {
-                    v.as_mut_slice::<i64>()[row] = value;
+                    set_i64(v, row, value);
                 } else {
                     v.set_null(row);
                 }
@@ -809,12 +809,12 @@ impl HunkReader {
                         for (&id, v) in self.ids.iter().zip(&mut *vectors) {
                             match id {
                                 0 => v.insert(row, self.cur_path.as_str()),
-                                1 => v.as_mut_slice::<i32>()[row] = old_no,
+                                1 => set_i32(v, row, old_no),
                                 2 => v.set_null(row),
                                 3 => v.insert(row, "-"),
                                 4 => v.insert(row, self.hunk_header.as_str()),
                                 5 => v.insert(row, text),
-                                u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                                u64::MAX => set_i64(v, row, self.offset),
                                 _ => anyhow::bail!("invalid diff_hunks projection"),
                             }
                         }
@@ -831,11 +831,11 @@ impl HunkReader {
                             match id {
                                 0 => v.insert(row, self.cur_path.as_str()),
                                 1 => v.set_null(row),
-                                2 => v.as_mut_slice::<i32>()[row] = new_no,
+                                2 => set_i32(v, row, new_no),
                                 3 => v.insert(row, "+"),
                                 4 => v.insert(row, self.hunk_header.as_str()),
                                 5 => v.insert(row, text),
-                                u64::MAX => v.as_mut_slice::<i64>()[row] = self.offset,
+                                u64::MAX => set_i64(v, row, self.offset),
                                 _ => anyhow::bail!("invalid diff_hunks projection"),
                             }
                         }
