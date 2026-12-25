@@ -956,7 +956,7 @@ fn cli_file_stdin_and_compact_formats() {
 
     // Schema discovery supports --json, --jsonl, --tsv, --csv
     let schema = query(r, &["schema"]);
-    assert_eq!(schema["tables"].as_array().unwrap().len(), 9);
+    assert_eq!(schema["tables"].as_array().unwrap().len(), 10);
     assert_eq!(schema["table_functions"].as_array().unwrap().len(), 8);
     assert!(run(r, &["--jsonl", "schema"]).status.success());
     assert!(run(r, &["--tsv", "schema"]).status.success());
@@ -2131,4 +2131,112 @@ fn history_filters_markdown_no_header_and_completions() {
             .status
             .success()
     );
+}
+
+#[test]
+fn multi_repo_queries_and_repl_timer_and_history() {
+    use std::{fs, io::Write, process::Stdio};
+    let root = tempfile::tempdir().unwrap();
+    let alpha = root.path().join("alpha");
+    let beta = root.path().join("beta");
+    fs::create_dir(&alpha).unwrap();
+    fs::create_dir(&beta).unwrap();
+    fs::create_dir(root.path().join("not-a-repo")).unwrap();
+
+    git(&alpha, &["init", "-q", "-b", "main"]);
+    fs::write(alpha.join("app.rs"), "// TODO: alpha\n").unwrap();
+    git(&alpha, &["add", "."]);
+    git(&alpha, &["commit", "-m", "alpha-1"]);
+
+    git(&beta, &["init", "-q", "-b", "main"]);
+    fs::write(beta.join("lib.rs"), "// TODO: beta\n").unwrap();
+    git(&beta, &["add", "."]);
+    git(&beta, &["commit", "-m", "beta-1"]);
+    git(&beta, &["commit", "--allow-empty", "-m", "beta-2"]);
+
+    // Repeated --repo unions views and table functions with a leading repo column.
+    let multi = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args([
+            "--repo",
+            alpha.to_str().unwrap(),
+            "--repo",
+            beta.to_str().unwrap(),
+            "--json",
+            "select repo, count(*) as n from commits group by repo order by repo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        multi.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multi.stderr)
+    );
+    let data: Value = serde_json::from_slice(&multi.stdout).unwrap();
+    assert!(data["repo"].is_null());
+    assert_eq!(data["repos"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        data["rows"],
+        json!([
+            {"repo": "alpha", "n": 1},
+            {"repo": "beta", "n": 2}
+        ])
+    );
+
+    // --repos-dir discovers immediate child repos, skipping non-git directories, and supports grep().
+    let dir_out = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .args([
+            "--repos-dir",
+            root.path().to_str().unwrap(),
+            "--json",
+            "select repo, path, line from grep('TODO') order by repo",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dir_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dir_out.stderr)
+    );
+    let dir_data: Value = serde_json::from_slice(&dir_out.stdout).unwrap();
+    assert_eq!(
+        dir_data["rows"],
+        json!([
+            {"repo": "alpha", "path": "app.rs", "line": "// TODO: alpha"},
+            {"repo": "beta", "path": "lib.rs", "line": "// TODO: beta"}
+        ])
+    );
+
+    // repos view exposes attached repositories in both single-repo and multi-repo mode.
+    let single_repos = query(&alpha, &["select repo from repos"]);
+    assert_eq!(single_repos["rows"], json!([{"repo": "alpha"}]));
+
+    // REPL .timer on and persistent ASKGIT_HISTORY file across sessions.
+    let hist_file = root.path().join("repl.hist");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .env("ASKGIT_HISTORY", &hist_file)
+        .args(["--repo", alpha.to_str().unwrap(), "repl"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b".timer on\n.format tsv\nSELECT subject FROM commits;\n.history\n.quit\n")
+        .unwrap();
+    let repl_out = child.wait_with_output().unwrap();
+    assert!(
+        repl_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&repl_out.stderr)
+    );
+    let stdout = std::str::from_utf8(&repl_out.stdout).unwrap();
+    assert!(stdout.contains("Timer is on."));
+    assert!(stdout.contains("alpha-1"));
+    assert!(stdout.contains("Time: "));
+    assert!(stdout.contains("1  SELECT subject FROM commits;"));
+    let saved = fs::read_to_string(&hist_file).unwrap();
+    assert!(saved.contains("SELECT subject FROM commits;"));
 }

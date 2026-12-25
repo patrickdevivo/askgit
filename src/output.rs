@@ -1,10 +1,10 @@
 use crate::{
     changes::{Changes, Diff, DiffHunks, DiffWorktree, SearchDiffs},
     commits::{Commits, Parents, Trailers},
-    git::History,
+    git::NamedHistory,
     inspect::{Blame, Grep, ReadFile},
     snapshot::{Branches, Files, Refs, Status, Tags, Tree},
-    table::{Scan, Schema},
+    table::{Column, Scan, Schema, Type},
 };
 use anyhow::{Context, Result, bail};
 use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
@@ -52,6 +52,33 @@ pub fn version(out: &mut impl Write, format: Format, no_header: bool) -> Result<
     Ok(())
 }
 
+const REPOS_SCHEMA: &Schema = &Schema {
+    name: "repos",
+    signature: None,
+    key: &["repo"],
+    scope: "Resolved local repositories attached to the current query (one row in single-repo mode, N rows with repeated --repo or --repos-dir).",
+    columns: &[
+        Column {
+            name: "repo",
+            ty: Type::Text,
+            nullable: false,
+            description: "Repository display name (directory basename, disambiguated if repeated)",
+        },
+        Column {
+            name: "path",
+            ty: Type::Text,
+            nullable: false,
+            description: "Canonical repository directory path",
+        },
+        Column {
+            name: "revision",
+            ty: Type::Text,
+            nullable: true,
+            description: "Pinned revision or range, NULL for unborn HEAD",
+        },
+    ],
+};
+
 pub fn schema(
     out: &mut impl Write,
     format: Format,
@@ -68,6 +95,7 @@ pub fn schema(
         Trailers::SCHEMA,
         Tags::SCHEMA,
         Status::SCHEMA,
+        REPOS_SCHEMA,
     ];
     let all_functions = [
         Tree::SCHEMA,
@@ -961,7 +989,7 @@ fn value(col: &dyn Array, row: usize) -> Result<Value> {
 pub fn render(
     out: &mut impl Write,
     result: Arrow<'_>,
-    history: &History,
+    repos: &[NamedHistory],
     format: Format,
     no_header: bool,
 ) -> Result<()> {
@@ -1000,13 +1028,33 @@ pub fn render(
                 .iter()
                 .map(|f| json!({"name":f.name(),"type":f.data_type().to_string()}))
                 .collect();
-            write!(
-                out,
-                "{{\"version\":1,\"repo\":{},\"revision\":{},\"columns\":{},\"rows\":[",
-                json!(history.repo.to_string_lossy()),
-                json!(history.revision),
-                json!(columns)
-            )?;
+            if repos.len() == 1 {
+                let history = &repos[0].history;
+                write!(
+                    out,
+                    "{{\"version\":1,\"repo\":{},\"revision\":{},\"columns\":{},\"rows\":[",
+                    json!(history.repo.to_string_lossy()),
+                    json!(history.revision),
+                    json!(columns)
+                )?;
+            } else {
+                let repo_meta: Vec<_> = repos
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "repo": r.name,
+                            "path": r.history.repo.to_string_lossy(),
+                            "revision": r.history.revision,
+                        })
+                    })
+                    .collect();
+                write!(
+                    out,
+                    "{{\"version\":1,\"repo\":null,\"revision\":null,\"repos\":{},\"columns\":{},\"rows\":[",
+                    json!(repo_meta),
+                    json!(columns)
+                )?;
+            }
         }
         Format::Jsonl | Format::Table | Format::Expanded => {}
         Format::Tsv => {

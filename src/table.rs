@@ -125,10 +125,7 @@ impl<S: Scan> VTab for Source<S> {
     }
 }
 
-pub fn register<S: Scan>(db: &Connection, history: &History) -> Result<()> {
-    db.register_table_function_with_extra_info::<Source<S>, _>(
-        &format!("git_{}", S::SCHEMA.name),
-        history,
-    )?;
+pub fn register_as<S: Scan>(db: &Connection, name: &str, history: &History) -> Result<()> {
+    db.register_table_function_with_extra_info::<Source<S>, _>(name, history)?;
     Ok(())
 }

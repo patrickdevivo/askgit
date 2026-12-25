@@ -4,17 +4,18 @@ mod completions;
 mod git;
 mod inspect;
 mod output;
+mod repl;
 mod snapshot;
 mod table;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use duckdb::{Config, Connection};
-use git::History;
+use git::{History, NamedHistory};
 use output::Format;
 use std::{
     fs,
-    io::{self, BufRead, BufWriter, IsTerminal, Read, Write},
+    io::{self, BufWriter, IsTerminal, Read, Write},
     path::PathBuf,
     process::ExitCode,
     sync::{
@@ -23,7 +24,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const AFTER_HELP: &str = "\
@@ -37,6 +38,7 @@ Tables (run `askgit schema [name]` or `askgit schema --json` for full details):
   branches(name, is_remote, is_head, commit_hash, upstream, ahead, behind, track_status)
   tags(tag_name, tag_hash, target_hash, target_type, tagger_name, tagger_email, tagged_at, message)
   status(path, index_status, worktree_status, staged, old_path)
+  repos(repo, path, revision)
 
 Table functions:
   tree(rev := NULL) -> (path, object_hash, object_type, mode)
@@ -55,55 +57,7 @@ Examples:
   askgit --rev main..HEAD --jsonl 'SELECT commit_hash, subject FROM commits LIMIT 10'
   askgit repl";
 
-const SETUP_SQL: &str = "\
-CREATE VIEW commits AS SELECT * FROM git_commits();
-CREATE VIEW parents AS SELECT * FROM git_parents();
-CREATE VIEW trailers AS SELECT * FROM git_trailers();
-CREATE VIEW changes AS SELECT * FROM git_changes();
-CREATE VIEW files AS SELECT * FROM git_files();
-CREATE VIEW refs AS SELECT * FROM git_refs();
-CREATE VIEW branches AS SELECT * FROM git_branches();
-CREATE VIEW tags AS SELECT * FROM git_tags();
-CREATE VIEW status AS SELECT * FROM git_status();
-CREATE MACRO tree(rev := NULL) AS TABLE
-  SELECT * FROM git_tree(coalesce(rev::VARCHAR, ''));
-CREATE MACRO diff(base, head, renames := false) AS TABLE
-  SELECT * FROM git_diff(
-    coalesce(base::VARCHAR, ''),
-    coalesce(head::VARCHAR, ''),
-    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
-  );
-CREATE MACRO diff_hunks(base, head, path := NULL, renames := false) AS TABLE
-  SELECT * FROM git_diff_hunks(
-    coalesce(base::VARCHAR, ''),
-    coalesce(head::VARCHAR, ''),
-    coalesce(path::VARCHAR, ''),
-    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
-  );
-CREATE MACRO diff_worktree(scope := 'unstaged', path := NULL, renames := false) AS TABLE
-  SELECT * FROM git_diff_worktree(
-    coalesce(scope::VARCHAR, 'unstaged'),
-    coalesce(path::VARCHAR, ''),
-    CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
-  );
-CREATE MACRO blame(path, rev := NULL) AS TABLE
-  SELECT * FROM git_blame(coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''));
-CREATE MACRO read_file(path, rev := NULL, max_bytes := 1048576) AS TABLE
-  SELECT * FROM git_read_file(coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''), coalesce(max_bytes::BIGINT, 1048576));
-CREATE MACRO grep(pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false) AS TABLE
-  SELECT * FROM git_grep(
-    coalesce(pattern::VARCHAR, ''),
-    coalesce(rev::VARCHAR, ''),
-    coalesce(pathspec::VARCHAR, ''),
-    CASE WHEN coalesce(fixed::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END,
-    CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
-  );
-CREATE MACRO search_diffs(pattern, regex := false, ignore_case := false) AS TABLE
-  SELECT * FROM git_search_diffs(
-    coalesce(pattern::VARCHAR, ''),
-    CASE WHEN coalesce(regex::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END,
-    CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END
-  );
+const LOCK_SQL: &str = "\
 SET temp_directory='';
 SET enable_external_access=false;
 SET lock_configuration=true;";
@@ -113,6 +67,8 @@ Commands:
   .schema [name]        Show all tables/functions or one by name
   .expanded | .x        Toggle vertical record format
   .format <fmt>         Set output format: table, expanded, json, jsonl, tsv, csv, markdown
+  .timer [on|off]       Toggle query timing display
+  .history              Show recent REPL history
   .help                 Show this help
   .quit | .exit         Exit the REPL
 End SQL statements with ';'.";
@@ -120,9 +76,12 @@ End SQL statements with ';'.";
 #[derive(Parser)]
 #[command(version, about, after_help = AFTER_HELP)]
 struct Cli {
-    /// Local working tree or bare repository
-    #[arg(short = 'r', long, default_value = ".")]
-    repo: PathBuf,
+    /// Local working tree or bare repository (repeatable for multi-repo queries)
+    #[arg(short = 'r', long = "repo", value_name = "PATH", action = clap::ArgAction::Append)]
+    repos: Vec<PathBuf>,
+    /// Discover all immediate Git repositories inside DIR for multi-repo queries
+    #[arg(long, value_name = "DIR")]
+    repos_dir: Option<PathBuf>,
     /// A commit, branch, tag or two-dot range A..B (default: HEAD)
     #[arg(long, conflicts_with = "all")]
     rev: Option<String>,
@@ -187,20 +146,31 @@ struct Cli {
 }
 
 impl Cli {
-    fn resolve_history(&self) -> Result<History> {
-        let mut history = if self.all {
-            History::resolve_all(self.repo.clone())?
-        } else {
-            History::resolve(self.repo.clone(), self.rev.as_deref().unwrap_or("HEAD"))?
-        };
-        history.mailmap = self.mailmap;
-        history.renames = self.renames;
-        history.since = self.since.clone();
-        history.until = self.until.clone();
-        history.author = self.author.clone();
-        history.first_parent = self.first_parent;
-        history.paths = self.paths.clone();
-        Ok(history)
+    fn resolve_repos(&self) -> Result<Vec<NamedHistory>> {
+        let mut paths = self.repos.clone();
+        if let Some(dir) = &self.repos_dir {
+            paths.extend(git::discover_repos(dir)?);
+        }
+        if paths.is_empty() {
+            paths.push(PathBuf::from("."));
+        }
+        let mut histories = Vec::with_capacity(paths.len());
+        for path in paths {
+            let mut history = if self.all {
+                History::resolve_all(path)?
+            } else {
+                History::resolve(path, self.rev.as_deref().unwrap_or("HEAD"))?
+            };
+            history.mailmap = self.mailmap;
+            history.renames = self.renames;
+            history.since = self.since.clone();
+            history.until = self.until.clone();
+            history.author = self.author.clone();
+            history.first_parent = self.first_parent;
+            history.paths = self.paths.clone();
+            histories.push(history);
+        }
+        Ok(git::name_repos(histories))
     }
 
     fn format(&self) -> Format {
@@ -310,33 +280,162 @@ impl Drop for QueryTimeout {
     }
 }
 
-fn open_db(history: &History) -> Result<Connection> {
+fn sql_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn register_repo_tables(db: &Connection, history: &History, suffix: &str) -> Result<()> {
+    let name = |base: &str| format!("git_{base}{suffix}");
+    table::register_as::<commits::Commits>(db, &name("commits"), history)?;
+    table::register_as::<commits::Parents>(db, &name("parents"), history)?;
+    table::register_as::<commits::Trailers>(db, &name("trailers"), history)?;
+    table::register_as::<changes::Changes>(db, &name("changes"), history)?;
+    table::register_as::<snapshot::Files>(db, &name("files"), history)?;
+    table::register_as::<snapshot::Tree>(db, &name("tree"), history)?;
+    table::register_as::<snapshot::Refs>(db, &name("refs"), history)?;
+    table::register_as::<snapshot::Branches>(db, &name("branches"), history)?;
+    table::register_as::<snapshot::Tags>(db, &name("tags"), history)?;
+    table::register_as::<snapshot::Status>(db, &name("status"), history)?;
+    table::register_as::<changes::Diff>(db, &name("diff"), history)?;
+    table::register_as::<changes::DiffHunks>(db, &name("diff_hunks"), history)?;
+    table::register_as::<changes::DiffWorktree>(db, &name("diff_worktree"), history)?;
+    table::register_as::<changes::SearchDiffs>(db, &name("search_diffs"), history)?;
+    table::register_as::<inspect::Blame>(db, &name("blame"), history)?;
+    table::register_as::<inspect::ReadFile>(db, &name("read_file"), history)?;
+    table::register_as::<inspect::Grep>(db, &name("grep"), history)?;
+    Ok(())
+}
+
+fn build_setup_sql(repos: &[NamedHistory]) -> String {
+    use std::fmt::Write as _;
+    let mut sql = String::new();
+
+    // Always expose repos(repo, path, revision).
+    sql.push_str("CREATE VIEW repos AS ");
+    for (i, r) in repos.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" UNION ALL ");
+        }
+        let rev_expr = r
+            .history
+            .revision
+            .as_deref()
+            .map_or_else(|| "NULL::VARCHAR".to_owned(), sql_quote);
+        let _ = write!(
+            sql,
+            "SELECT {}::VARCHAR AS repo, {}::VARCHAR AS path, {} AS revision",
+            sql_quote(&r.name),
+            sql_quote(&r.history.repo.to_string_lossy()),
+            rev_expr
+        );
+    }
+    sql.push_str(";\n");
+
+    let view_names = [
+        "commits", "parents", "trailers", "changes", "files", "refs", "branches", "tags", "status",
+    ];
+    let single = repos.len() == 1;
+    for view in view_names {
+        if single {
+            let _ = writeln!(sql, "CREATE VIEW {view} AS SELECT * FROM git_{view}();");
+        } else {
+            let _ = write!(sql, "CREATE VIEW {view} AS ");
+            for (i, r) in repos.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" UNION ALL ");
+                }
+                let _ = write!(
+                    sql,
+                    "SELECT {}::VARCHAR AS repo, * FROM git_{view}_{i}()",
+                    sql_quote(&r.name)
+                );
+            }
+            sql.push_str(";\n");
+        }
+    }
+
+    let macro_defs: &[(&str, &str, &str)] = &[
+        ("tree", "rev := NULL", "coalesce(rev::VARCHAR, '')"),
+        (
+            "diff",
+            "base, head, renames := false",
+            "coalesce(base::VARCHAR, ''), coalesce(head::VARCHAR, ''), CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END",
+        ),
+        (
+            "diff_hunks",
+            "base, head, path := NULL, renames := false",
+            "coalesce(base::VARCHAR, ''), coalesce(head::VARCHAR, ''), coalesce(path::VARCHAR, ''), CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END",
+        ),
+        (
+            "diff_worktree",
+            "scope := 'unstaged', path := NULL, renames := false",
+            "coalesce(scope::VARCHAR, 'unstaged'), coalesce(path::VARCHAR, ''), CASE WHEN coalesce(renames::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END",
+        ),
+        (
+            "blame",
+            "path, rev := NULL",
+            "coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, '')",
+        ),
+        (
+            "read_file",
+            "path, rev := NULL, max_bytes := 1048576",
+            "coalesce(path::VARCHAR, ''), coalesce(rev::VARCHAR, ''), coalesce(max_bytes::BIGINT, 1048576)",
+        ),
+        (
+            "grep",
+            "pattern, rev := NULL, pathspec := NULL, fixed := false, ignore_case := false",
+            "coalesce(pattern::VARCHAR, ''), coalesce(rev::VARCHAR, ''), coalesce(pathspec::VARCHAR, ''), CASE WHEN coalesce(fixed::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END, CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END",
+        ),
+        (
+            "search_diffs",
+            "pattern, regex := false, ignore_case := false",
+            "coalesce(pattern::VARCHAR, ''), CASE WHEN coalesce(regex::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END, CASE WHEN coalesce(ignore_case::BOOLEAN, false) THEN 1::BIGINT ELSE 0::BIGINT END",
+        ),
+    ];
+
+    for (name, params, args) in macro_defs {
+        if single {
+            let _ = writeln!(
+                sql,
+                "CREATE MACRO {name}({params}) AS TABLE SELECT * FROM git_{name}({args});"
+            );
+        } else {
+            let _ = write!(sql, "CREATE MACRO {name}({params}) AS TABLE ");
+            for (i, r) in repos.iter().enumerate() {
+                if i > 0 {
+                    sql.push_str(" UNION ALL ");
+                }
+                let _ = write!(
+                    sql,
+                    "SELECT {}::VARCHAR AS repo, * FROM git_{name}_{i}({args})",
+                    sql_quote(&r.name)
+                );
+            }
+            sql.push_str(";\n");
+        }
+    }
+
+    sql.push_str(LOCK_SQL);
+    sql
+}
+
+fn open_db(repos: &[NamedHistory]) -> Result<Connection> {
     let config = Config::default().enable_autoload_extension(false)?;
     let db = Connection::open_in_memory_with_flags(config).context("opening in-memory DuckDB")?;
-    table::register::<commits::Commits>(&db, history)?;
-    table::register::<commits::Parents>(&db, history)?;
-    table::register::<commits::Trailers>(&db, history)?;
-    table::register::<changes::Changes>(&db, history)?;
-    table::register::<snapshot::Files>(&db, history)?;
-    table::register::<snapshot::Tree>(&db, history)?;
-    table::register::<snapshot::Refs>(&db, history)?;
-    table::register::<snapshot::Branches>(&db, history)?;
-    table::register::<snapshot::Tags>(&db, history)?;
-    table::register::<snapshot::Status>(&db, history)?;
-    table::register::<changes::Diff>(&db, history)?;
-    table::register::<changes::DiffHunks>(&db, history)?;
-    table::register::<changes::DiffWorktree>(&db, history)?;
-    table::register::<changes::SearchDiffs>(&db, history)?;
-    table::register::<inspect::Blame>(&db, history)?;
-    table::register::<inspect::ReadFile>(&db, history)?;
-    table::register::<inspect::Grep>(&db, history)?;
-    db.execute_batch(SETUP_SQL)?;
+    if repos.len() == 1 {
+        register_repo_tables(&db, &repos[0].history, "")?;
+    } else {
+        for (i, r) in repos.iter().enumerate() {
+            register_repo_tables(&db, &r.history, &format!("_{i}"))?;
+        }
+    }
+    db.execute_batch(&build_setup_sql(repos))?;
     Ok(db)
 }
 
 fn run_query(
     db: &Connection,
-    history: &History,
+    repos: &[NamedHistory],
     sql: &str,
     format: Format,
     no_header: bool,
@@ -357,7 +456,7 @@ fn run_query(
         }
     };
     drop(timer);
-    output::render(out, result, history, format, no_header)?;
+    output::render(out, result, repos, format, no_header)?;
     Ok(())
 }
 
@@ -376,55 +475,76 @@ fn parse_format(name: &str) -> Result<Format> {
     }
 }
 
+fn format_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs_f64();
+    if secs < 1.0 {
+        format!("{:.1} ms", secs * 1000.0)
+    } else {
+        format!("{secs:.3} s")
+    }
+}
+
 fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
-    let history = cli.resolve_history()?;
-    let db = open_db(&history)?;
+    let repos = cli.resolve_repos()?;
+    let db = open_db(&repos)?;
     let mut format = cli.format();
+    let mut show_timer = false;
+    let mut hist = repl::HistoryStore::load();
     let interactive = io::stdin().is_terminal();
     if interactive {
-        let rev_label = history.revision.as_deref().map_or("unborn HEAD", |r| {
-            if r.len() > 12 && !r.contains("..") {
-                &r[..12]
-            } else {
-                r
-            }
-        });
+        let label = if repos.len() == 1 {
+            repos[0]
+                .history
+                .revision
+                .as_deref()
+                .map_or("unborn HEAD", |r| {
+                    if r.len() > 12 && !r.contains("..") {
+                        &r[..12]
+                    } else {
+                        r
+                    }
+                })
+                .to_owned()
+        } else {
+            format!("{} repos", repos.len())
+        };
         writeln!(
             out,
-            "askgit {} ({rev_label}): type SQL ending with ';', or .help / .quit",
+            "askgit {} ({label}): type SQL ending with ';', or .help / .quit",
             env!("CARGO_PKG_VERSION")
         )?;
         out.flush()?;
     }
 
-    let stdin = io::stdin();
-    let mut reader = stdin.lock();
     let mut buf = String::new();
-    let mut line = String::new();
     loop {
-        if interactive {
-            if buf.is_empty() {
-                write!(out, "askgit> ")?;
-            } else {
-                write!(out, "     -> ")?;
+        let prompt = if buf.is_empty() {
+            "askgit> "
+        } else {
+            "     -> "
+        };
+        let line = match repl::read_line(prompt, hist.entries(), out)? {
+            repl::ReadOutcome::Line(l) => l,
+            repl::ReadOutcome::Interrupted => {
+                buf.clear();
+                continue;
             }
-            out.flush()?;
-        }
-        line.clear();
-        if reader.read_line(&mut line)? == 0 {
-            if !buf.trim().is_empty() {
-                if let Err(err) =
-                    run_query(&db, &history, &buf, format, cli.no_header, cli.timeout, out)
-                {
-                    eprintln!("askgit: {}", format_error(&err));
+            repl::ReadOutcome::Eof => {
+                if !buf.trim().is_empty() {
+                    hist.push(&buf);
+                    let start = Instant::now();
+                    if let Err(err) =
+                        run_query(&db, &repos, &buf, format, cli.no_header, cli.timeout, out)
+                    {
+                        eprintln!("askgit: {}", format_error(&err));
+                    } else if show_timer {
+                        writeln!(out, "Time: {}", format_elapsed(start.elapsed()))?;
+                    }
+                    out.flush()?;
                 }
-                out.flush()?;
+                break;
             }
-            if interactive {
-                writeln!(out)?;
-            }
-            break;
-        }
+        };
 
         let trimmed = line.trim();
         if buf.is_empty() {
@@ -455,6 +575,29 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
                         };
                         writeln!(out, "Expanded display is {label}.")?;
                     }
+                    "timer" => match parts.next() {
+                        Some("on") => {
+                            show_timer = true;
+                            writeln!(out, "Timer is on.")?;
+                        }
+                        Some("off") => {
+                            show_timer = false;
+                            writeln!(out, "Timer is off.")?;
+                        }
+                        None => {
+                            show_timer = !show_timer;
+                            let label = if show_timer { "on" } else { "off" };
+                            writeln!(out, "Timer is {label}.")?;
+                        }
+                        Some(other) => {
+                            eprintln!("askgit: unknown timer setting {other:?} (expected on or off)")
+                        }
+                    },
+                    "history" => {
+                        for (i, entry) in hist.entries().iter().enumerate() {
+                            writeln!(out, "{:>4}  {}", i + 1, entry.replace('\n', " "))?;
+                        }
+                    }
                     "format" => match parts.next() {
                         Some(name) => match parse_format(name) {
                             Ok(f) => {
@@ -478,15 +621,20 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
 
         buf.push_str(&line);
         if trimmed.ends_with(';') {
+            hist.push(&buf);
+            let start = Instant::now();
             if let Err(err) =
-                run_query(&db, &history, &buf, format, cli.no_header, cli.timeout, out)
+                run_query(&db, &repos, &buf, format, cli.no_header, cli.timeout, out)
             {
                 eprintln!("askgit: {}", format_error(&err));
+            } else if show_timer {
+                writeln!(out, "Time: {}", format_elapsed(start.elapsed()))?;
             }
             out.flush()?;
             buf.clear();
         }
     }
+    hist.save();
     Ok(())
 }
 
@@ -516,11 +664,11 @@ fn run(cli: &Cli) -> Result<()> {
             [cmd] if cmd == "repl" => run_repl(cli, &mut out)?,
             _ => {
                 let sql = cli.load_sql()?;
-                let history = cli.resolve_history()?;
-                let db = open_db(&history)?;
+                let repos = cli.resolve_repos()?;
+                let db = open_db(&repos)?;
                 run_query(
                     &db,
-                    &history,
+                    &repos,
                     &sql,
                     format,
                     cli.no_header,
@@ -531,11 +679,11 @@ fn run(cli: &Cli) -> Result<()> {
         }
     } else {
         let sql = cli.load_sql()?;
-        let history = cli.resolve_history()?;
-        let db = open_db(&history)?;
+        let repos = cli.resolve_repos()?;
+        let db = open_db(&repos)?;
         run_query(
             &db,
-            &history,
+            &repos,
             &sql,
             format,
             cli.no_header,

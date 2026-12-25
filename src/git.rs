@@ -1,8 +1,10 @@
 //! One immutable revision selection per query and cancellable Git streams.
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    collections::HashMap,
+    fs,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, ChildStdout, Command, Stdio},
     thread::{self, JoinHandle},
 };
@@ -35,6 +37,62 @@ pub struct History {
     pub author: Option<String>,
     pub first_parent: bool,
     pub paths: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct NamedHistory {
+    pub name: String,
+    pub history: History,
+}
+
+pub fn discover_repos(dir: &Path) -> Result<Vec<PathBuf>> {
+    let dir = dir
+        .canonicalize()
+        .context("cannot find --repos-dir directory")?;
+    ensure!(dir.is_dir(), "--repos-dir path is not a directory");
+    let mut candidates = Vec::new();
+    for entry in fs::read_dir(&dir)? {
+        let path = entry?.path();
+        if path.is_dir() {
+            candidates.push(path);
+        }
+    }
+    candidates.sort();
+    let mut repos = Vec::new();
+    for path in candidates {
+        let out = git(&path).args(["rev-parse", "--git-dir"]).output()?;
+        if out.status.success() {
+            repos.push(path);
+        }
+    }
+    ensure!(
+        !repos.is_empty(),
+        "no Git repositories found inside {}",
+        dir.display()
+    );
+    Ok(repos)
+}
+
+pub fn name_repos(histories: Vec<History>) -> Vec<NamedHistory> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut named = Vec::with_capacity(histories.len());
+    for history in histories {
+        let raw = history
+            .repo
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("repo");
+        let base = raw.strip_suffix(".git").filter(|s| !s.is_empty()).unwrap_or(raw);
+        let count = counts.entry(base.to_owned()).or_insert(0);
+        *count += 1;
+        let name = if *count == 1 {
+            base.to_owned()
+        } else {
+            format!("{base}#{count}")
+        };
+        named.push(NamedHistory { name, history });
+    }
+    named
 }
 
 pub(crate) fn git(repo: &PathBuf) -> Command {

@@ -47,6 +47,7 @@ cargo install --git https://github.com/patrickdevivo/askgit --locked
 | `branches` | Local and remote-tracking branches with upstream ahead/behind status |
 | `tags` | Lightweight and annotated tags with tagger metadata and messages |
 | `status` | Working tree and staged index changes relative to `HEAD` (excluding ignored files) |
+| `repos` | Attached repositories for the current query (`repo`, `path`, `revision`) |
 | `tree([rev])` | Tracked files in the committed tree at any historical revision |
 | `diff(base, head, [renames])` | Net file changes and line counts between any two revisions, including merges (opt-in rename detection) |
 | `diff_hunks(base, head, [path], [renames])` | Added and deleted lines with exact line numbers between any two revisions |
@@ -195,7 +196,8 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 
 | Flag | Description |
 |---|---|
-| `-r, --repo PATH` | Local checkout, subdirectory, or bare repository (default `.`) |
+| `-r, --repo PATH` | Local checkout, subdirectory, or bare repository (default `.`, repeatable for multi-repo queries) |
+| `--repos-dir DIR` | Discover all immediate Git repositories inside `DIR` for multi-repo queries |
 | `--rev REV` | Commit, branch, tag, or two-dot range `A..B` (default `HEAD`) |
 | `--all` | Walk commits across all local branches and tags |
 | `--since / --after DATE` | Limit commits more recent than `DATE` (pushed down to `git log`) |
@@ -215,7 +217,7 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `--markdown / --md` | GitHub-flavored Markdown pipe table |
 | `--no-header` | Omit the header row in `--tsv` and `--csv` output |
 
-Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv`/`--markdown` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt, `askgit schema [name]` to inspect a table or function, `askgit completions <bash|zsh|fish>` for shell completions, or `askgit --help` for a quick cheat sheet.
+Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv`/`--markdown` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt (with arrow-key line editing, persistent `~/.askgit_history`, and `.timer on`), `askgit schema [name]` to inspect a table or function, `askgit completions <bash|zsh|fish>` for shell completions, or `askgit --help` for a quick cheat sheet. Pass `--repo` multiple times or `--repos-dir DIR` to query across repositories with an automatic leading `repo` column.
 
 ## Using `askgit` with coding agents
 

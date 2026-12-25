@@ -132,6 +132,16 @@ One row per path with staged or unstaged changes (or untracked files) in the wor
 | staged | BOOLEAN | `true` when `index_status` is non-NULL |
 | old_path | VARCHAR | Original path for staged renames or copies, NULL otherwise |
 
+## repos
+
+One row per resolved local repository attached to the current query (one row in single-repo mode, or one row per repository when `--repo` is repeated or `--repos-dir` is used). In multi-repo mode, every table and table function also includes a leading `repo` (`VARCHAR`) column matching `repos.repo`.
+
+| Column | SQL type | Meaning |
+|---|---|---|
+| repo | VARCHAR | Repository display name (directory basename, disambiguated with `#2`, `#3` if repeated) |
+| path | VARCHAR | Canonical repository directory path |
+| revision | VARCHAR | Pinned revision or range, NULL for unborn `HEAD` |
+
 ## Table functions
 
 `askgit schema --json` lists parameterized Git primitives under `table_functions`.
