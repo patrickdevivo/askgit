@@ -82,7 +82,10 @@ pub fn name_repos(histories: Vec<History>) -> Vec<NamedHistory> {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("repo");
-        let base = raw.strip_suffix(".git").filter(|s| !s.is_empty()).unwrap_or(raw);
+        let base = raw
+            .strip_suffix(".git")
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw);
         let count = counts.entry(base.to_owned()).or_insert(0);
         *count += 1;
         let name = if *count == 1 {

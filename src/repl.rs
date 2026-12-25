@@ -338,18 +338,18 @@ fn read_line_raw(prompt: &str, history: &[String], out: &mut impl Write) -> Resu
                 }
                 lb.delete_char();
             }
-            1 => lb.move_home(), // Ctrl-A
-            5 => lb.move_end(), // Ctrl-E
-            2 => lb.move_left(), // Ctrl-B
-            6 => lb.move_right(), // Ctrl-F
+            1 => lb.move_home(),    // Ctrl-A
+            5 => lb.move_end(),     // Ctrl-E
+            2 => lb.move_left(),    // Ctrl-B
+            6 => lb.move_right(),   // Ctrl-F
             11 => lb.kill_to_end(), // Ctrl-K
-            21 => lb.clear(), // Ctrl-U
+            21 => lb.clear(),       // Ctrl-U
             23 => lb.delete_word(), // Ctrl-W
             12 => {
                 // Ctrl-L
                 write!(out, "\x1b[2J\x1b[H")?;
             }
-            16 => lb.history_up(history), // Ctrl-P
+            16 => lb.history_up(history),   // Ctrl-P
             14 => lb.history_down(history), // Ctrl-N
             8 | 127 => lb.backspace(),
             0x1b => {

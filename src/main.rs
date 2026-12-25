@@ -590,7 +590,9 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
                             writeln!(out, "Timer is {label}.")?;
                         }
                         Some(other) => {
-                            eprintln!("askgit: unknown timer setting {other:?} (expected on or off)")
+                            eprintln!(
+                                "askgit: unknown timer setting {other:?} (expected on or off)"
+                            )
                         }
                     },
                     "history" => {
@@ -623,8 +625,7 @@ fn run_repl(cli: &Cli, out: &mut impl Write) -> Result<()> {
         if trimmed.ends_with(';') {
             hist.push(&buf);
             let start = Instant::now();
-            if let Err(err) =
-                run_query(&db, &repos, &buf, format, cli.no_header, cli.timeout, out)
+            if let Err(err) = run_query(&db, &repos, &buf, format, cli.no_header, cli.timeout, out)
             {
                 eprintln!("askgit: {}", format_error(&err));
             } else if show_timer {
