@@ -6,13 +6,13 @@ const BASH: &str = r#"_askgit() {
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-r --repo --rev --all --since --after --until --before --author --first-parent --path --mailmap --renames --json --jsonl --tsv --csv --markdown --md --no-header -x --expanded --timeout -f --file -h --help -V --version"
+    opts="-r --repo --repos-dir --rev --all --since --after --until --before --author --first-parent --path --mailmap --renames --json --jsonl --tsv --csv --markdown --md --no-header -x --expanded --timeout -f --file -h --help -V --version"
     subcmds="schema version repl completions"
-    relations="commits parents trailers changes files refs branches tags status tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
+    relations="commits parents trailers changes files refs branches tags status repos tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
     shells="bash zsh fish"
 
     case "${prev}" in
-        -r|--repo)
+        -r|--repo|--repos-dir)
             COMPREPLY=( $(compgen -d -- "${cur}") )
             return 0
             ;;
@@ -45,13 +45,14 @@ const ZSH: &str = r#"#compdef askgit
 _askgit() {
     local -a relations shells
     relations=(
-        commits parents trailers changes files refs branches tags status
+        commits parents trailers changes files refs branches tags status repos
         tree diff diff_hunks diff_worktree blame read_file grep search_diffs
     )
     shells=(bash zsh fish)
 
     _arguments -s \
-        '(-r --repo)'{-r,--repo}'[Local working tree or bare repository]:directory:_files -/' \
+        '(-r --repo)'{-r,--repo}'[Local working tree or bare repository (repeatable)]:directory:_files -/' \
+        '--repos-dir[Discover immediate Git repositories inside directory]:directory:_files -/' \
         '(--all)--rev[Commit, branch, tag, or two-dot range A..B]:rev:' \
         '(--rev)--all[Walk commits across all local branches and tags]' \
         '--since[Limit commits more recent than date]:date:' \
@@ -91,7 +92,8 @@ _askgit "$@"
 "#;
 
 const FISH: &str = r#"complete -c askgit -f
-complete -c askgit -s r -l repo -r -a "(__fish_complete_directories)" -d "Local working tree or bare repository"
+complete -c askgit -s r -l repo -r -a "(__fish_complete_directories)" -d "Local working tree or bare repository (repeatable)"
+complete -c askgit -l repos-dir -r -a "(__fish_complete_directories)" -d "Discover immediate Git repositories inside directory"
 complete -c askgit -l rev -r -d "Commit, branch, tag, or two-dot range A..B"
 complete -c askgit -l all -d "Walk commits across all local branches and tags"
 complete -c askgit -l since -r -d "Limit commits more recent than date"
@@ -121,7 +123,7 @@ complete -c askgit -n "not __fish_seen_subcommand_from schema version repl compl
 complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "repl" -d "Start interactive SQL shell"
 complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "completions" -d "Generate shell completion script"
 
-complete -c askgit -n "__fish_seen_subcommand_from schema" -a "commits parents trailers changes files refs branches tags status tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
+complete -c askgit -n "__fish_seen_subcommand_from schema" -a "commits parents trailers changes files refs branches tags status repos tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
 complete -c askgit -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
 "#;
 
