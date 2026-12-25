@@ -13,8 +13,8 @@ Run `askgit --help` for the compact table and column cheat sheet (all 9 tables a
 
 ## Core workflow
 
-- Always pass `--repo PATH` when not already in the target repository, `--rev A..B` (two-dot range) to bound large histories, and `--timeout SECONDS` when running exploratory queries on huge repositories.
-- Prefer `--tsv` or `--jsonl` to minimize output tokens; use `--json` when you need the pinned revision and column type metadata.
+- Always pass `--repo PATH` when not already in the target repository, `--rev A..B` (two-dot range) or `--since`/`--until`/`--author`/`--path` to bound large histories, and `--timeout SECONDS` when running exploratory queries on huge repositories.
+- Prefer `--tsv` or `--jsonl` to minimize output tokens, `--markdown` for pasting results into reports/PRs, or `--json` when you need the pinned revision and column type metadata.
 - Pass `-f query.sql` or `-` (stdin) for multi-CTE queries instead of complex shell quoting.
 - Select only the columns you need—projection pushdown skips expensive Git work:
   - `changes` / `diff` / `search_diffs`: omit `additions` and `deletions` unless line counts matter; omit `status`/`*_hash`/`*_mode` for fastest `--name-only` scans.

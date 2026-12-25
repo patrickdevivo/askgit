@@ -30,6 +30,11 @@ pub struct History {
     pub all_refs: bool,
     pub mailmap: bool,
     pub renames: bool,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub author: Option<String>,
+    pub first_parent: bool,
+    pub paths: Vec<String>,
 }
 
 pub(crate) fn git(repo: &PathBuf) -> Command {
@@ -112,6 +117,11 @@ impl History {
             all_refs: false,
             mailmap: false,
             renames: false,
+            since: None,
+            until: None,
+            author: None,
+            first_parent: false,
+            paths: Vec::new(),
         })
     }
 
@@ -140,7 +150,12 @@ impl History {
         if !self.all_refs && self.revision.is_none() {
             return Ok(None);
         }
-        let mut cmd = git(&self.repo);
+        let dir = if self.paths.is_empty() {
+            self.repo.clone()
+        } else {
+            self.work_root()?
+        };
+        let mut cmd = git(&dir);
         cmd.args([
             "log",
             "--no-color",
@@ -150,12 +165,35 @@ impl History {
             "--encoding=UTF-8",
             "-z",
         ])
-        .args(options)
-        .arg(format!("--format={format}"));
+        .args(options);
+        if self.first_parent {
+            cmd.arg("--first-parent");
+        }
+        if let Some(since) = &self.since {
+            ensure!(!since.contains('\0'), "--since contains a NUL byte");
+            cmd.arg(format!("--since={since}"));
+        }
+        if let Some(until) = &self.until {
+            ensure!(!until.contains('\0'), "--until contains a NUL byte");
+            cmd.arg(format!("--until={until}"));
+        }
+        if let Some(author) = &self.author {
+            ensure!(!author.contains('\0'), "--author contains a NUL byte");
+            cmd.arg(format!("--author={author}"));
+        }
+        cmd.arg(format!("--format={format}"));
         if self.all_refs {
-            cmd.args(["--all", "--"]);
+            cmd.arg("--all");
         } else if let Some(revision) = &self.revision {
-            cmd.args([revision.as_str(), "--"]);
+            cmd.arg(revision.as_str());
+        }
+        cmd.arg("--");
+        for path in &self.paths {
+            ensure!(
+                !path.is_empty() && !path.contains('\0'),
+                "--path must be a non-empty pathspec without NUL bytes"
+            );
+            cmd.arg(path);
         }
         Ok(Some(GitStream::start(&mut cmd, "log", 0)?))
     }

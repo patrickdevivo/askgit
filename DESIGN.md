@@ -34,7 +34,7 @@ Git emits all raw records before the line counts for each commit. Only the combi
 ## Constraints and follow-ups
 
 - Git data stays on disk in the existing repository. No persistent analytical storage. The Git process has its own traversal memory, which can grow with history size. Benchmark the entire invocation.
-- Column projection is implemented. SQL predicates run in DuckDB. Use explicit revision bounds to reduce Git work. Avoid implicit date or path rewrites that change reachable history.
+- Column projection is implemented. SQL predicates run in DuckDB. Use explicit revision bounds (`--rev A..B`) or pushed-down Git history filters (`--since`, `--until`, `--author`, `--first-parent`, `--path`) to reduce Git work on large repositories.
 - The input contract is ordinary Git text log output. Invalid UTF-8 fails the scan. Malformed objects with embedded NULs are outside the supported input contract. A query stopped early cannot verify unread commits.
 - Local trusted use only. External access restrictions are defense in depth. No promises of isolation for untrusted SQL, repositories or Git configuration. Future work includes byte budgets, structured diagnostics, shallow-history warnings and truly streaming result delivery.
 - Keep one small Rust package until there is a demonstrated second consumer for the scanner. No hosted services, model calls, GitHub credentials, daemon or extension installation.

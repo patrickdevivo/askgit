@@ -27,6 +27,27 @@ fn git(repo: &Path, args: &[&str]) -> String {
     );
     String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
+fn git_at(repo: &Path, args: &[&str], author: &str, email: &str, date: &str) {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", author)
+        .env("GIT_AUTHOR_EMAIL", email)
+        .env("GIT_COMMITTER_NAME", author)
+        .env("GIT_COMMITTER_EMAIL", email)
+        .env("GIT_AUTHOR_DATE", date)
+        .env("GIT_COMMITTER_DATE", date)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {:?}: {}",
+        args,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
 fn repo() -> TempDir {
     let tmp = tempfile::tempdir().unwrap();
     git(tmp.path(), &["init", "-q", "-b", "main"]);
@@ -1966,6 +1987,143 @@ fn tree_branches_trailers_and_diff_worktree() {
     );
     assert!(
         !run(remote.path(), &["select * from diff_worktree()"])
+            .status
+            .success()
+    );
+}
+
+#[test]
+fn history_filters_markdown_no_header_and_completions() {
+    use std::fs;
+    let tmp = repo();
+    let r = tmp.path();
+
+    fs::create_dir(r.join("src")).unwrap();
+    fs::write(r.join("src/a.rs"), "a\n").unwrap();
+    git(r, &["add", "."]);
+    git_at(
+        r,
+        &["commit", "-m", "early"],
+        "Ada",
+        "ada@example.org",
+        "2020-01-01T00:00:00Z",
+    );
+
+    git(r, &["checkout", "-q", "-b", "side"]);
+    fs::write(r.join("side.txt"), "s\n").unwrap();
+    git(r, &["add", "."]);
+    git_at(
+        r,
+        &["commit", "-m", "side-work"],
+        "Bob",
+        "bob@example.org",
+        "2022-06-01T00:00:00Z",
+    );
+
+    git(r, &["checkout", "-q", "main"]);
+    fs::write(r.join("docs.md"), "d\n").unwrap();
+    git(r, &["add", "."]);
+    git_at(
+        r,
+        &["commit", "-m", "main-work"],
+        "Ada",
+        "ada@example.org",
+        "2023-01-01T00:00:00Z",
+    );
+    git_at(
+        r,
+        &["merge", "--no-ff", "side", "-m", "merge-side"],
+        "Ada",
+        "ada@example.org",
+        "2023-06-01T00:00:00Z",
+    );
+
+    // --since / --until / --author / --first-parent / --path pushdown into git log.
+    assert_eq!(
+        query(
+            r,
+            &[
+                "--since",
+                "2022-01-01T00:00:00Z",
+                "--until",
+                "2023-02-01T00:00:00Z",
+                "select subject from commits order by subject",
+            ],
+        )["rows"],
+        json!([{"subject": "main-work"}, {"subject": "side-work"}])
+    );
+    assert_eq!(
+        query(r, &["--author", "Bob", "select subject from commits"])["rows"],
+        json!([{"subject": "side-work"}])
+    );
+    assert_eq!(
+        query(
+            r,
+            &[
+                "--first-parent",
+                "select subject from commits order by committed_at",
+            ],
+        )["rows"],
+        json!([
+            {"subject": "early"},
+            {"subject": "main-work"},
+            {"subject": "merge-side"}
+        ])
+    );
+    // --path works from a subdirectory and filters both commits and changes.
+    assert_eq!(
+        query(
+            &r.join("src"),
+            &["--path", "src/a.rs", "select subject from commits"],
+        )["rows"],
+        json!([{"subject": "early"}])
+    );
+
+    // --markdown / --md escapes pipes and newlines and renders NULL as empty.
+    let md = run(
+        r,
+        &[
+            "--md",
+            "select 'a|b' as col, 'line1\nline2' as multi, null as empty",
+        ],
+    );
+    assert!(
+        md.status.success(),
+        "{}",
+        String::from_utf8_lossy(&md.stderr)
+    );
+    assert_eq!(
+        std::str::from_utf8(&md.stdout).unwrap(),
+        "| col | multi | empty |\n| --- | --- | --- |\n| a\\|b | line1<br>line2 |  |\n"
+    );
+    assert!(run(r, &["--markdown", "schema", "commits"]).status.success());
+
+    // --no-header suppresses header rows for --tsv and --csv.
+    let tsv = run(r, &["--tsv", "--no-header", "select 1 as a, 'x' as b"]);
+    assert!(tsv.status.success());
+    assert_eq!(std::str::from_utf8(&tsv.stdout).unwrap(), "1\tx\n");
+
+    let csv = run(r, &["--csv", "--no-header", "select 1 as a, 'x' as b"]);
+    assert!(csv.status.success());
+    assert_eq!(std::str::from_utf8(&csv.stdout).unwrap(), "1,x\n");
+
+    // completions works outside any git repo for bash, zsh, and fish; rejects unknown shells.
+    let non_repo = tempfile::tempdir().unwrap();
+    for (shell, marker) in [
+        ("bash", "complete -F _askgit askgit"),
+        ("zsh", "#compdef askgit"),
+        ("fish", "complete -c askgit"),
+    ] {
+        let out = run(non_repo.path(), &["completions", shell]);
+        assert!(
+            out.status.success(),
+            "{shell}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(std::str::from_utf8(&out.stdout).unwrap().contains(marker));
+    }
+    assert!(
+        !run(non_repo.path(), &["completions", "tcsh"])
             .status
             .success()
     );
