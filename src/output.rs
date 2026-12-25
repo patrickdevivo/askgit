@@ -169,7 +169,10 @@ pub fn schema(
             }
         }
         Format::Markdown => {
-            writeln!(out, "| kind | relation | column | type | nullable | description |")?;
+            writeln!(
+                out,
+                "| kind | relation | column | type | nullable | description |"
+            )?;
             writeln!(out, "| --- | --- | --- | --- | --- | --- |")?;
             for (kind, list) in [
                 ("table", tables.as_slice()),

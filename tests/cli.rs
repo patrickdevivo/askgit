@@ -2096,7 +2096,11 @@ fn history_filters_markdown_no_header_and_completions() {
         std::str::from_utf8(&md.stdout).unwrap(),
         "| col | multi | empty |\n| --- | --- | --- |\n| a\\|b | line1<br>line2 |  |\n"
     );
-    assert!(run(r, &["--markdown", "schema", "commits"]).status.success());
+    assert!(
+        run(r, &["--markdown", "schema", "commits"])
+            .status
+            .success()
+    );
 
     // --no-header suppresses header rows for --tsv and --csv.
     let tsv = run(r, &["--tsv", "--no-header", "select 1 as a, 'x' as b"]);
