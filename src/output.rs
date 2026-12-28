@@ -34,6 +34,16 @@ pub enum Format {
     Markdown,
 }
 
+const SKILL_MD: &str = include_str!("../skills/askgit/SKILL.md");
+
+pub fn skill(out: &mut impl Write, format: Format) -> Result<()> {
+    match format {
+        Format::Json | Format::Jsonl => writeln!(out, "{}", json!({"skill": SKILL_MD}))?,
+        _ => out.write_all(SKILL_MD.as_bytes())?,
+    }
+    Ok(())
+}
+
 pub fn version(out: &mut impl Write, format: Format, no_header: bool) -> Result<()> {
     let v = env!("CARGO_PKG_VERSION");
     match format {

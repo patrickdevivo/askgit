@@ -217,13 +217,19 @@ More ready-to-run queries live in [examples/](examples/) (including first-parent
 | `--markdown / --md` | GitHub-flavored Markdown pipe table |
 | `--no-header` | Omit the header row in `--tsv` and `--csv` output |
 
-Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv`/`--markdown` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt (with arrow-key line editing, persistent `~/.askgit_history`, and `.timer on`), `askgit schema [name]` to inspect a table or function, `askgit completions <bash|zsh|fish>` for shell completions, or `askgit --help` for a quick cheat sheet. Pass `--repo` multiple times or `--repos-dir DIR` to query across repositories with an automatic leading `repo` column.
+Terminal tables automatically fit your terminal width, preview the first and last 20 rows for large results, and dim table borders (respecting `NO_COLOR`). Use `-x` for vertical record view or `--json`/`--tsv`/`--markdown` for full output. Run `askgit` with no arguments (or `askgit repl`) for an interactive SQL prompt (with arrow-key line editing, persistent `~/.askgit_history`, and `.timer on`), `askgit schema [name]` to inspect a table or function, `askgit skill` for built-in LLM/agent usage guidance, `askgit completions <bash|zsh|fish>` for shell completions, or `askgit --help` for a quick cheat sheet. Pass `--repo` multiple times or `--repos-dir DIR` to query across repositories with an automatic leading `repo` column.
 
 ## Using `askgit` with coding agents
 
 Instead of chaining brittle `git log` shell pipelines, a coding agent can answer multi-commit questions in a single structured query. Use `--tsv` or `--jsonl` to keep token usage low, or `--json` when column types and pinned revisions matter.
 
-Install the bundled agent skill from [skills/askgit/SKILL.md](skills/askgit/SKILL.md):
+The agent skill is built directly into the binary so an LLM can discover and load usage guidance on demand without installing anything extra:
+
+```sh
+askgit skill
+```
+
+Or install the bundled agent skill from [skills/askgit/SKILL.md](skills/askgit/SKILL.md):
 
 ```sh
 npx skills add patrickdevivo/askgit

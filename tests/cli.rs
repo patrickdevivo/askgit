@@ -2240,3 +2240,28 @@ fn multi_repo_queries_and_repl_timer_and_history() {
     let saved = fs::read_to_string(&hist_file).unwrap();
     assert!(saved.contains("SELECT subject FROM commits;"));
 }
+
+#[test]
+fn skill_command_prints_embedded_guide_without_repo() {
+    let expected = include_str!("../skills/askgit/SKILL.md");
+    let non_repo = tempfile::tempdir().unwrap();
+
+    let plain = run(non_repo.path(), &["skill"]);
+    assert!(
+        plain.status.success(),
+        "{}",
+        String::from_utf8_lossy(&plain.stderr)
+    );
+    assert_eq!(std::str::from_utf8(&plain.stdout).unwrap(), expected);
+
+    let as_json = query(non_repo.path(), &["skill"]);
+    assert_eq!(as_json, json!({"skill": expected}));
+
+    let help = Command::new(env!("CARGO_BIN_EXE_askgit"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = std::str::from_utf8(&help.stdout).unwrap();
+    assert!(help_text.contains("askgit skill"));
+}

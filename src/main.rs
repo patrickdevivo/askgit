@@ -51,6 +51,7 @@ Table functions:
   search_diffs(pattern, regex := false, ignore_case := false) -> (commit_hash, parent_hash, path, status, old_hash, new_hash, old_mode, new_mode, additions, deletions, old_path)
 
 Examples:
+  askgit skill                # LLM / agent usage guide (SKILL.md)
   askgit schema commits
   askgit 'SELECT count(*) FROM commits'
   askgit --tsv -f examples/hot_files.sql
@@ -140,7 +141,7 @@ struct Cli {
     /// Read the SQL query from a file, or "-" for stdin
     #[arg(short = 'f', long, value_name = "PATH", conflicts_with = "args")]
     file: Option<PathBuf>,
-    /// SQL query, "-" for stdin, "schema [name]", "completions <shell>", "version", or "repl"
+    /// SQL query, "-" for stdin, "schema [name]", "skill", "completions <shell>", "version", or "repl"
     #[arg(value_name = "SQL", num_args = 0..=2)]
     args: Vec<String>,
 }
@@ -658,6 +659,7 @@ fn run(cli: &Cli) -> Result<()> {
                 output::schema(&mut out, format, Some(name), cli.no_header)?
             }
             [cmd] if cmd == "version" => output::version(&mut out, format, cli.no_header)?,
+            [cmd] if cmd == "skill" => output::skill(&mut out, format)?,
             [cmd] if cmd == "completions" => {
                 bail!("missing shell name (usage: askgit completions <bash|zsh|fish>)")
             }
