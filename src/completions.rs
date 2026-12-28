@@ -7,7 +7,7 @@ const BASH: &str = r#"_askgit() {
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
     opts="-r --repo --repos-dir --rev --all --since --after --until --before --author --first-parent --path --mailmap --renames --json --jsonl --tsv --csv --markdown --md --no-header -x --expanded --timeout -f --file -h --help -V --version"
-    subcmds="schema version repl completions"
+    subcmds="schema skill version repl completions"
     relations="commits parents trailers changes files refs branches tags status repos tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
     shells="bash zsh fish"
 
@@ -75,7 +75,7 @@ _askgit() {
         '(-f --file)'{-f,--file}'[Read SQL query from file or - for stdin]:file:_files' \
         '(-h --help)'{-h,--help}'[Print help]' \
         '(-V --version)'{-V,--version}'[Print version]' \
-        '1:command or SQL:(schema version repl completions)' \
+        '1:command or SQL:(schema skill version repl completions)' \
         '2:argument:->arg2'
 
     case "$state" in
@@ -118,10 +118,11 @@ complete -c askgit -s f -l file -r -F -d "Read SQL query from file or - for stdi
 complete -c askgit -s h -l help -d "Print help"
 complete -c askgit -s V -l version -d "Print version"
 
-complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "schema" -d "Show table and function schema"
-complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "version" -d "Show askgit version"
-complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "repl" -d "Start interactive SQL shell"
-complete -c askgit -n "not __fish_seen_subcommand_from schema version repl completions" -a "completions" -d "Generate shell completion script"
+complete -c askgit -n "not __fish_seen_subcommand_from schema skill version repl completions" -a "schema" -d "Show table and function schema"
+complete -c askgit -n "not __fish_seen_subcommand_from schema skill version repl completions" -a "skill" -d "Print built-in LLM/agent usage guide (SKILL.md)"
+complete -c askgit -n "not __fish_seen_subcommand_from schema skill version repl completions" -a "version" -d "Show askgit version"
+complete -c askgit -n "not __fish_seen_subcommand_from schema skill version repl completions" -a "repl" -d "Start interactive SQL shell"
+complete -c askgit -n "not __fish_seen_subcommand_from schema skill version repl completions" -a "completions" -d "Generate shell completion script"
 
 complete -c askgit -n "__fish_seen_subcommand_from schema" -a "commits parents trailers changes files refs branches tags status repos tree diff diff_hunks diff_worktree blame read_file grep search_diffs"
 complete -c askgit -n "__fish_seen_subcommand_from completions" -a "bash zsh fish"
