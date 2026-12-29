@@ -17,7 +17,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 duckdb = { version = "1.20001.0", features = ["bundled", "vtab", "json"] }
 serde_json = "1"
-comfy-table = { version = "7.1", default-features = false }
+comfy-table = { version = "8.0", default-features = false }
 
 [profile.release]
 strip = true
