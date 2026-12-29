@@ -609,7 +609,7 @@ fn render_table(
     }
 
     let mut table = Table::new();
-    table.load_preset(UTF8_FULL_CONDENSED);
+    table.load_style(UTF8_FULL_CONDENSED);
 
     let Some(limit) = max_width.filter(|&w| table_width(&natural_w) > w) else {
         table.set_header(headers);

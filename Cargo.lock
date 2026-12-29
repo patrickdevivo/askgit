@@ -174,7 +174,7 @@ dependencies = [
  "atoi",
  "base64",
  "chrono",
- "comfy-table 8.0.1",
+ "comfy-table",
  "half",
  "lexical-core",
  "num-traits",
@@ -279,7 +279,7 @@ version = "1.6.0"
 dependencies = [
  "anyhow",
  "clap",
- "comfy-table 7.2.2",
+ "comfy-table",
  "duckdb",
  "serde_json",
  "tempfile",
@@ -444,16 +444,6 @@ name = "colorchoice"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
-
-[[package]]
-name = "comfy-table"
-version = "7.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "958c5d6ecf1f214b4c2bbbbf6ab9523a864bd136dcf71a7e8904799acfe1ad47"
-dependencies = [
- "unicode-segmentation",
- "unicode-width",
-]
 
 [[package]]
 name = "comfy-table"
